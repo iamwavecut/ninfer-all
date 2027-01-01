@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -158,6 +159,10 @@ template <typename Banks>
 // (vmm::GranuleExchange). Empty when the cache has less to give. Outside capture.
 [[nodiscard]] GrowableRegion borrow_span(ExpertDelivery& delivery, std::size_t bytes,
                                          std::size_t reserve);
+// borrow_span for a call that pauses: beside `headroom` too where there is room, since the other
+// sequences' caches may grow meanwhile.
+[[nodiscard]] GrowableRegion borrow_paused_span(ExpertDelivery& delivery, std::size_t bytes,
+                                                std::size_t reserve, std::size_t headroom);
 // After the span: its buffers back to the expert cache, once the span's work on `stream` is done.
 void return_span(ExpertDelivery& delivery, GrowableRegion& borrowed, cudaStream_t stream);
 
@@ -168,6 +173,18 @@ struct SpanGuard {
     GrowableRegion& borrowed;
     cudaStream_t stream;
     ~SpanGuard();
+};
+
+// What a prompt call pauses for, after each of its layers but the last: other sequences' work, told
+// the share of the caller's step that the layers since the last pause were. `part` is this call's of
+// that step, whose halves run apart where the cache cannot lend the whole step's rows.
+struct PromptPauses {
+    const std::function<void(double)>* between = nullptr;
+    double part                                = 1.0;
+
+    explicit operator bool() const { return between != nullptr; }
+    [[nodiscard]] PromptPauses of(double share) const { return {between, part * share}; }
+    void run(double share) const { (*between)(share * part); }
 };
 
 // The pace of a prompt call that pauses between its layers: an event a layer keeps the host at most

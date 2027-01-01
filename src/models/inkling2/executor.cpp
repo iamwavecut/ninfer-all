@@ -410,10 +410,7 @@ struct Executor::Impl {
     DeviceBuffer logits_bf16;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
-    // --interleave-prompts: a paused prompt call's cross-visit buffers live outside `workspace`,
-    // which nested work resets. One paused prompt at a time (the scheduler never nests pauses).
-    std::unique_ptr<WorkspaceArena> pause_call;
-    std::size_t pause_call_bytes = 0;
+    LayerPace pace; // of a prompt call that pauses (--interleave-prompts)
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::map<std::uint32_t, GraphEntry> graphs;
@@ -814,13 +811,11 @@ struct Executor::Impl {
         kv_backed = kv_fixed;
         if (paged) { build_pool(); }
         if (options.image_cells > 0) { plan_vision(); }
-        span_tokens     = options.interleave_prompts ? 0 : plan_span();
+        span_tokens     = plan_span();
         span_borrow     = growing && span_tokens != 0;
-        std::size_t arena_bytes = plan_workspace() +
-                                  (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
-        if (tower) { arena_bytes = std::max(arena_bytes, tower->workspace_bytes()); }
-        pause_call_bytes = options.interleave_prompts ? call_bytes(int(options.prefill_chunk)) : 0;
-        workspace_bytes  = arena_bytes + pause_call_bytes;
+        workspace_bytes = plan_workspace() +
+                          (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
+        if (tower) { workspace_bytes = std::max(workspace_bytes, tower->workspace_bytes()); }
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -835,10 +830,7 @@ struct Executor::Impl {
                     "prompt chunk");
             }
         }
-        workspace = std::make_unique<WorkspaceArena>(arena_bytes);
-        if (options.interleave_prompts) {
-            pause_call = std::make_unique<WorkspaceArena>(pause_call_bytes);
-        }
+        workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine || options.dflash2 || options.eagle3) { make_spine(); }
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
@@ -4331,15 +4323,15 @@ struct Executor::Impl {
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::uint32_t> branches = {},
                  std::uint32_t shared = 0, std::span<const ImageRows> images = {},
-                 std::uint32_t state_at = 0, const Between* between = nullptr) {
+                 std::uint32_t state_at = 0, PromptPauses pauses = {}) {
         const int t = int(tokens.size());
-        if (std::uint32_t(t) > options.prefill_chunk && branches.empty() && images.empty()) {
-            if (between != nullptr) {
-                throw std::invalid_argument(
-                    "inkling2 forward: a prompt span cannot pause between the layers of a prompt "
-                    "step");
-            }
-            forward_span(sequence, tokens, logit_rows);
+        if (!options.interleave_prompts || !branches.empty() || !images.empty() ||
+            std::uint32_t(t) < Executor::kLendTokens) {
+            pauses = {};
+        }
+        if ((std::uint32_t(t) > options.prefill_chunk && branches.empty() && images.empty()) ||
+            pauses) {
+            forward_span(sequence, tokens, logit_rows, {}, pauses);
             return;
         }
         if (sequence >= options.sequences || t <= 0 || std::uint32_t(t) > options.prefill_chunk ||
@@ -4357,11 +4349,6 @@ struct Executor::Impl {
         if (!images.empty() && branching) {
             throw std::invalid_argument("inkling2 forward_branches: images in a branch pass");
         }
-        const Between* pause =
-            between != nullptr && options.interleave_prompts && !branching && images.empty() &&
-                    t >= int(Executor::kLendTokens)
-                ? between
-                : nullptr;
         check_images(images, t);
         const std::uint32_t first = positions[sequence];
         if (first + std::uint32_t(t) > options.max_context) {
@@ -4411,7 +4398,7 @@ struct Executor::Impl {
         const int tap_rows = c.kept - tap_first;
         c.plane = std::int64_t(t) * hidden;
         c.spark_rows = c.kept;
-        run_with_taps(c, images, tap_first, tap_rows, pause, tokens, pos);
+        run_with_taps(c, images, tap_first, tap_rows);
         if (tap_rows > 0) {
             spine->commit(spine->lane(sequence), first + std::uint32_t(tap_first), 0,
                           std::uint32_t(tap_rows), stream);
@@ -4453,12 +4440,18 @@ struct Executor::Impl {
     // the workspace. A chunk's visits read and write only its call and its sequence's caches,
     // rings and histories, which each visit has advanced through the chunks before it, so a span
     // computes the bits its chunks would one after another; the logit rows are the last chunk's.
+    //
+    // With `pauses` a call of any width runs so in borrowed memory, and after every visit but the
+    // last the other sequences' work runs: everything the rest of the call reads is in that memory
+    // or in the sequence's own caches, and the workspace holds only a visit's temporaries.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows, const ScoreRows& score = {}) {
+                      std::uint32_t logit_rows, const ScoreRows& score = {},
+                      const PromptPauses& pauses = {}) {
         const int n = int(tokens.size());
         const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
         const int last_t = n - (n - 1) / c * c;
-        if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
+        if (sequence >= options.sequences ||
+            std::uint32_t(n) > (pauses ? std::max(span_tokens, options.prefill_chunk) : span_tokens) ||
             logit_rows > std::min<std::uint32_t>(std::uint32_t(last_t), kMaxLogitRows)) {
             throw std::invalid_argument("inkling2 forward: invalid prompt span");
         }
@@ -4469,8 +4462,18 @@ struct Executor::Impl {
         back(sequence, start + std::uint32_t(n));
         GrowableRegion borrowed;
         const SpanGuard guard{delivery.get(), borrowed, stream};
-        if (span_borrow) {
-            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
+        if (span_borrow || pauses) {
+            const std::size_t bytes = span_buffers(std::size_t(n));
+            // A call that pauses keeps its positions besides.
+            const std::size_t own = round_up(std::size_t(n) * 4, kAlign);
+            borrowed = pauses ? borrow_paused_span(*delivery, bytes + own, launch_reserve(),
+                                                   kKvHeadroom)
+                              : borrow_span(*delivery, bytes, launch_reserve());
+            if (!borrowed && std::uint32_t(n) <= options.prefill_chunk && score.take == nullptr) {
+                // A chunk that the cache cannot lend its buffers' memory runs in the workspace.
+                forward(sequence, tokens, logit_rows);
+                return;
+            }
             if (!borrowed) {
                 // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
                 // whose buffers it may lend, down to chunk by chunk, which compute the same bits.
@@ -4484,8 +4487,10 @@ struct Executor::Impl {
                     forward_span(sequence, tokens.subspan(half), 0, score.from(half));
                     return;
                 }
-                forward(sequence, tokens.first(half), 0);
-                forward(sequence, tokens.subspan(half), logit_rows);
+                const double part = double(half) / double(n);
+                forward(sequence, tokens.first(half), 0, {}, 0, {}, 0, pauses.of(part));
+                forward(sequence, tokens.subspan(half), logit_rows, {}, 0, {}, 0,
+                        pauses.of(1.0 - part));
                 return;
             }
         }
@@ -4503,6 +4508,13 @@ struct Executor::Impl {
         };
         const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
         const auto* d_ids = static_cast<const std::int32_t*>(d_tokens.p);
+        if (pauses) {
+            // The staged positions, which the others' work replaces.
+            void* own = take(std::size_t(n) * 4);
+            CUDA_CHECK(cudaMemcpyAsync(own, d_pos, std::size_t(n) * 4, cudaMemcpyDeviceToDevice,
+                                       stream));
+            d_pos = static_cast<const std::int32_t*>(own);
+        }
         std::vector<Call> calls(std::size_t((n + c - 1) / c));
         for (std::size_t k = 0; k < calls.size(); ++k) {
             const int row    = int(k) * c;
@@ -4525,6 +4537,11 @@ struct Executor::Impl {
             embed(call, {}, d_ids + row);
         }
         for (std::size_t v = 0; v < main_visits; ++v) {
+            if (pauses && v > 0) {
+                pace.passed(stream);
+                pauses.run(1.0 / double(main_visits - 1));
+                workspace->reset();
+            }
             for (Call& call : calls) {
                 visit(call, v);
                 keep_tap(call, v);
@@ -4751,25 +4768,11 @@ struct Executor::Impl {
 
     // The visits of a call, whose spine drafter gets its taps of rows [tap_first, tap_first +
     // tap_rows) as the visits end.
-    void run_with_taps(Call& c, std::span<const ImageRows> images, int tap_first, int tap_rows,
-                       const Between* between = nullptr,
-                       std::span<const std::int32_t> staged_tokens = {},
-                       std::span<const std::int32_t> staged_positions = {}) {
-        if (between != nullptr) {
-            if (!pause_call) {
-                throw std::logic_error("inkling2: a pause callback without a pause arena");
-            }
-            pause_call->reset();
-            place_call(c, [&](std::size_t bytes) { return pause_call->alloc_bytes(bytes).data; });
-        } else {
-            place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
-        }
+    void run_with_taps(Call& c, std::span<const ImageRows> images, int tap_first, int tap_rows) {
+        place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
         embed(c, images);
         c.guess = guess_budget > 0 && c.t == 1 && !c.chunk && c.q8;
         const bool ahead_call = ahead != nullptr && !c.chunk && c.q8;
-        const std::size_t pause_visits = main_visits > 1 ? main_visits - 1 : 0;
-        const double pause_share = pause_visits != 0 ? 1.0 / double(pause_visits) : 0.0;
-        double paused_share      = 0.0;
         for (std::size_t v = 0; v < main_visits; ++v) {
             if (ahead_call) { read_weights_ahead(v, c.t, c.guess); }
             visit(c, v);
@@ -4777,17 +4780,6 @@ struct Executor::Impl {
                 store_tap(spine_tap_after[v], c.states.buffers[c.states.cur], tap_first, tap_rows);
             }
             keep_tap(c, v);
-            if (between != nullptr && v + 1 < main_visits) {
-                const double share =
-                    v + 1 == pause_visits ? 1.0 - paused_share : pause_share;
-                paused_share += share;
-                (*between)(share);
-                // Nested work may have reset the workspace and overwritten the staged arrays.
-                // The prompt's cross-visit buffers live in pause_call; restore the positions and
-                // drop the nested scratch before the next visit.
-                if (!staged_tokens.empty()) { stage(staged_tokens, staged_positions, {}); }
-                workspace->reset();
-            }
         }
         join_guesses(c);
         if (ahead_call) { ahead->join(stream); }
@@ -5528,7 +5520,7 @@ std::string Executor::expert_cpu_description() const {
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const ImageRows> images,
                        std::uint32_t state_at, const Between* between) {
-    impl_->forward(sequence, tokens, logit_rows, {}, 0, images, state_at, between);
+    impl_->forward(sequence, tokens, logit_rows, {}, 0, images, state_at, {between});
 }
 
 std::uint32_t Executor::kept_tokens() const {

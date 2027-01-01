@@ -326,10 +326,7 @@ struct Executor::Impl {
     DeviceBuffer logits_bf16;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
-    // --interleave-prompts: a prompt step's residual (FP32) and normalized (BF16) rows live
-    // outside `workspace`, whose nested uses reset it between layers.
-    DeviceBuffer pause_h, pause_rows;
-    std::size_t pause_bytes = 0;
+    LayerPace pace; // of a prompt call that pauses (--interleave-prompts)
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     // Decode graphs by row count, verification graphs by 16 + rows; a sealed run's of several
@@ -737,16 +734,10 @@ struct Executor::Impl {
             kv_bytes = kv_fixed;
         }
         kv_backed       = kv_fixed;
-        span_tokens     = options.interleave_prompts ? 0 : plan_span();
+        span_tokens     = plan_span();
         span_borrow     = growing && span_tokens != 0;
-        const std::size_t arena_bytes =
-            plan_workspace() +
-            (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
-        pause_bytes = options.interleave_prompts
-                          ? std::size_t(options.prefill_chunk) * hidden * 4 +
-                                std::size_t(options.prefill_chunk) * hidden * 2
-                          : 0;
-        workspace_bytes = arena_bytes + pause_bytes;
+        workspace_bytes = plan_workspace() +
+                          (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -760,11 +751,7 @@ struct Executor::Impl {
                     " MiB free after the caches; lower --max-concurrency or --max-context");
             }
         }
-        workspace = std::make_unique<WorkspaceArena>(arena_bytes);
-        if (options.interleave_prompts) {
-            pause_h    = DeviceBuffer(std::size_t(options.prefill_chunk) * hidden * 4);
-            pause_rows = DeviceBuffer(std::size_t(options.prefill_chunk) * hidden * 2);
-        }
+        workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
         plan_ahead();
@@ -869,6 +856,14 @@ struct Executor::Impl {
     [[nodiscard]] std::size_t span_buffers(std::size_t n) const {
         return round_up(n * std::size_t(hidden) * 4, kAlign) +
                round_up(n * std::size_t(hidden) * 2, kAlign);
+    }
+
+    // What a span that pauses keeps besides: its positions, and the q8_1 rows of a last chunk of
+    // vector width.
+    [[nodiscard]] std::size_t paused_buffers(std::size_t n) const {
+        const int last = int(n - (n - 1) / options.prefill_chunk * options.prefill_chunk);
+        return round_up(n * 4, kAlign) +
+               (q8_rows(last) ? round_up(gguf::vector_activation_bytes(hidden, last), kAlign) : 0);
     }
 
     // The shortest span: two chunks. Contexts that share their room leave it that much.
@@ -1886,8 +1881,11 @@ struct Executor::Impl {
         kernels::Q8Rows rows;
     };
     Q8Act alloc_q8(int k, int t) {
+        return q8_at(workspace->alloc_bytes(gguf::vector_activation_bytes(k, t)).data, k, t);
+    }
+    [[nodiscard]] static Q8Act q8_at(void* base, int k, int t) {
         Q8Act q;
-        q.base    = workspace->alloc_bytes(gguf::vector_activation_bytes(k, t)).data;
+        q.base    = base;
         q.rows.qs = static_cast<std::int8_t*>(q.base);
         q.rows.ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(q.base) +
                                              gguf::vector_activation_scales_offset(k, t));
@@ -2482,15 +2480,14 @@ struct Executor::Impl {
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::uint32_t> branches = {},
-                 std::uint32_t shared = 0, std::uint32_t state_at = 0,
-                 const Between* between = nullptr) {
+                 std::uint32_t shared = 0, std::uint32_t state_at = 0, PromptPauses pauses = {}) {
         const int t = int(tokens.size());
-        if (std::uint32_t(t) > options.prefill_chunk && branches.empty()) {
-            if (between != nullptr) {
-                throw std::invalid_argument(
-                    "flint forward: a prompt span cannot pause between the layers of a prompt step");
-            }
-            forward_span(sequence, tokens, logit_rows);
+        if (!options.interleave_prompts || !branches.empty() ||
+            std::uint32_t(t) < Executor::kLendTokens) {
+            pauses = {};
+        }
+        if ((std::uint32_t(t) > options.prefill_chunk && branches.empty()) || pauses) {
+            forward_span(sequence, tokens, logit_rows, {}, pauses);
             return;
         }
         if (sequence >= options.sequences || t <= 0 || std::uint32_t(t) > options.prefill_chunk ||
@@ -2510,7 +2507,7 @@ struct Executor::Impl {
                                                 .t          = t,
                                                 .logit_rows = int(logit_rows),
                                                 .state_at   = state_at}};
-        pass(pieces, tokens, branches, shared, between);
+        pass(pieces, tokens, branches, shared);
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -2546,12 +2543,18 @@ struct Executor::Impl {
     // borrowed from an elastic expert cache (borrow_span) or else in the workspace. Each chunk's
     // arithmetic is pass()'s for that chunk alone, so a span computes the bits its chunks would one
     // after another; the logit rows are the last chunk's.
+    //
+    // With `pauses` a call of any width runs so in borrowed memory, and after every block but the
+    // last the other sequences' work runs: everything the rest of the call reads is in that memory
+    // or in the sequence's own caches, and the workspace holds only a block's temporaries.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows, const ScoreRows& score = {}) {
+                      std::uint32_t logit_rows, const ScoreRows& score = {},
+                      const PromptPauses& pauses = {}) {
         const int n = int(tokens.size());
         const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
         const int last_t = n - (n - 1) / c * c;
-        if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
+        if (sequence >= options.sequences ||
+            std::uint32_t(n) > (pauses ? std::max(span_tokens, options.prefill_chunk) : span_tokens) ||
             logit_rows > std::min<std::uint32_t>(std::uint32_t(last_t), kMaxLogitRows)) {
             throw std::invalid_argument("flint forward: invalid prompt span");
         }
@@ -2562,8 +2565,16 @@ struct Executor::Impl {
         back(sequence, start + std::uint32_t(n), true);
         GrowableRegion borrowed;
         const SpanGuard guard{delivery.get(), borrowed, stream};
-        if (span_borrow) {
-            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
+        if (span_borrow || pauses) {
+            const std::size_t bytes = span_buffers(std::size_t(n));
+            borrowed = pauses ? borrow_paused_span(*delivery, bytes + paused_buffers(std::size_t(n)),
+                                                   launch_reserve(), kKvHeadroom)
+                              : borrow_span(*delivery, bytes, launch_reserve());
+            if (!borrowed && std::uint32_t(n) <= options.prefill_chunk && score.take == nullptr) {
+                // A chunk that the cache cannot lend its rows' memory runs in the workspace.
+                forward(sequence, tokens, logit_rows);
+                return;
+            }
             if (!borrowed) {
                 // The cache cannot lend the span's rows now: its halves (whole chunks) as spans
                 // whose rows it may lend, down to chunk by chunk, which compute the same bits.
@@ -2577,8 +2588,9 @@ struct Executor::Impl {
                     forward_span(sequence, tokens.subspan(half), 0, score.from(half));
                     return;
                 }
-                forward(sequence, tokens.first(half), 0);
-                forward(sequence, tokens.subspan(half), logit_rows);
+                const double part = double(half) / double(n);
+                forward(sequence, tokens.first(half), 0, {}, 0, 0, pauses.of(part));
+                forward(sequence, tokens.subspan(half), logit_rows, {}, 0, 0, pauses.of(1.0 - part));
                 return;
             }
         }
@@ -2586,7 +2598,6 @@ struct Executor::Impl {
         std::vector<std::int32_t> pos(n);
         for (int i = 0; i < n; ++i) { pos[i] = std::int32_t(start) + i; }
         stage(tokens, pos, {});
-        const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
         workspace->reset();
         auto scope        = workspace->scope();
         std::size_t taken = 0;
@@ -2599,10 +2610,22 @@ struct Executor::Impl {
         auto* h    = static_cast<float*>(span_alloc(std::size_t(n) * hidden * 4));
         auto* rows = static_cast<__nv_bfloat16*>(span_alloc(std::size_t(n) * hidden * 2));
         embed(n, h);
+        // The staged positions, which the others' work replaces.
+        const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
+        if (pauses) {
+            void* own = span_alloc(std::size_t(n) * 4);
+            CUDA_CHECK(cudaMemcpyAsync(own, d_pos, std::size_t(n) * 4, cudaMemcpyDeviceToDevice,
+                                       stream));
+            d_pos = static_cast<const std::int32_t*>(own);
+        }
         // A last chunk of vector width keeps its normalized rows in q8_1, as pass() would.
         const bool tail_q8 = q8_rows(last_t);
         Q8Act tail_q;
-        if (tail_q8) { tail_q = alloc_q8(hidden, last_t); }
+        if (tail_q8) {
+            tail_q = pauses ? q8_at(span_alloc(gguf::vector_activation_bytes(hidden, last_t)), hidden,
+                                    last_t)
+                            : alloc_q8(hidden, last_t);
+        }
         for (int row = 0; row < n; row += c) {
             const int t   = std::min(c, n - row);
             const bool q8 = q8_rows(t);
@@ -2612,6 +2635,12 @@ struct Executor::Impl {
         }
         auto* mask_full = static_cast<__half*>(this->mask_full.p);
         for (std::size_t li = 0; li < layers.size(); ++li) {
+            if (pauses && li > 0) {
+                pace.passed(stream);
+                pauses.run(1.0 / double(layers.size() - 1));
+                prompt_pass = true;
+                workspace->reset();
+            }
             for (int row = 0; row < n; row += c) {
                 const int t      = std::min(c, n - row);
                 const bool q8    = q8_rows(t);
@@ -2918,8 +2947,7 @@ struct Executor::Impl {
     // the products, norms, routers and experts run over all its rows at once, the keys, values and
     // attention of each piece over its own sequence. Branches come with one piece.
     void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
-              std::span<const std::uint32_t> branches, std::uint32_t shared,
-              const Between* between = nullptr) {
+              std::span<const std::uint32_t> branches, std::uint32_t shared) {
         const int t = int(tokens.size());
         // No logits: a full last block only writes its keys and values (Executor::forward), unless
         // the drafter reads its output.
@@ -2927,11 +2955,6 @@ struct Executor::Impl {
                                          [](const PassPiece& pc) { return pc.logit_rows == 0; });
         const bool branching = !branches.empty();
         const bool several   = pieces.size() > 1;
-        const Between* pause =
-            between != nullptr && options.interleave_prompts && !branching && !several &&
-                    t >= int(Executor::kLendTokens)
-                ? between
-                : nullptr;
         for (const PassPiece& pc : pieces) {
             if (pc.first + std::uint32_t(pc.t) > options.max_context) {
                 throw std::invalid_argument("flint forward: context capacity exceeded");
@@ -2964,46 +2987,32 @@ struct Executor::Impl {
         const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
         workspace->reset();
         auto scope = workspace->scope();
-        float* h   = pause ? static_cast<float*>(pause_h.p)
-                           : static_cast<float*>(
-                                 workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+        auto* h = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
         embed(t, h);
         // Masks: each piece's sliding ring (its rows of mask_ring) and full-attention prefix (its
-        // rows of mask_full, one after another). Nested work during a pause resets the workspace
-        // and rewrites the chunk mask and staging buffers, so rebuild them before the next layer.
-        __half* mask_ring = nullptr;
-        __half* mask_full = nullptr;
-        Windows windows{};
-        int widest = 0;
-        const auto build_masks = [&]() {
-            mask_ring = static_cast<__half*>(
-                workspace->alloc_bytes(std::size_t(t) * prefill_ring * 2).data);
-            mask_full = static_cast<__half*>(this->mask_full.p);
-            std::size_t mask_at = 0;
-            widest = 0;
-            for (PassPiece& pc : pieces) {
-                pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
-                pc.mask_at    = mask_at;
-                mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
-                widest = std::max(widest, pc.t);
-                kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t,
-                                    prefill_ring, int(pc.first), prefill_ring, window, stream,
-                                    d_branch_starts, int(shared));
-                if (mask_full == nullptr) { continue; }
-                kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0,
-                                    0, stream, d_branch_starts, int(shared));
-            }
-            windows = attention_windows(pieces, t, mask_ring, mask_full);
-        };
-        build_masks();
+        // rows of mask_full, one after another).
+        auto* mask_ring = static_cast<__half*>(
+            workspace->alloc_bytes(std::size_t(t) * prefill_ring * 2).data);
+        auto* mask_full     = static_cast<__half*>(this->mask_full.p);
+        std::size_t mask_at = 0;
+        int widest          = 0;
+        for (PassPiece& pc : pieces) {
+            pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
+            pc.mask_at    = mask_at;
+            mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
+            widest = std::max(widest, pc.t);
+            kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t, prefill_ring,
+                                int(pc.first), prefill_ring, window, stream, d_branch_starts,
+                                int(shared));
+            if (mask_full == nullptr) { continue; }
+            kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
+                                stream, d_branch_starts, int(shared));
+        }
+        const Windows windows = attention_windows(pieces, t, mask_ring, mask_full);
         // Each block's normalized input rows; after the last block, the final-normed rows (q8_1
         // for a vector-width chunk).
         const bool q8 = q8_rows(t);
-        if (pause && q8) {
-            throw std::logic_error("flint: an interleaved prompt chunk cannot be vector width");
-        }
-        Tensor x = pause ? Tensor(pause_rows.p, DType::BF16, {hidden, t})
-                         : workspace->alloc(DType::BF16, {hidden, t});
+        Tensor x = workspace->alloc(DType::BF16, {hidden, t});
         Q8Act xq;
         if (q8) { xq = alloc_q8(hidden, t); }
         kernels::rms_norm(h, layers.front().input_norm, hidden, t, eps,
@@ -3026,26 +3035,11 @@ struct Executor::Impl {
         const int tap_rows  = kept_rows - tap_first;
         const bool last_tap =
             spine && tap_rows > 0 && spine->tap_of(std::uint32_t(layers.size() - 1)) >= 0;
-        const std::size_t pause_layers = layers.size() > 1 ? layers.size() - 1 : 0;
-        const double pause_share = pause_layers != 0 ? 1.0 / double(pause_layers) : 0.0;
-        double paused_share      = 0.0;
         for (std::size_t li = 0; li < layers.size(); ++li) {
             if (!run_block(li, pieces, t, h, x, xq, q8, mask_ring, mask_full, windows, widest,
                            d_pos, kv_only, last_tap, branches, several, shared, tap_first,
                            tap_rows)) {
                 break;
-            }
-            if (pause != nullptr && li + 1 < layers.size()) {
-                const double share = li + 1 == pause_layers ? 1.0 - paused_share : pause_share;
-                paused_share += share;
-                (*pause)(share);
-                prompt_pass = true;
-                // Nested work may have reset the workspace, overwritten the staging arrays and
-                // rebuilt the shared masks and chunk areas. This prompt's own rows live in
-                // pause_h/pause_rows; restore its positions and masks before the next layer.
-                stage(tokens, pos, {}, slots, starts);
-                workspace->reset();
-                build_masks();
             }
         }
         if (tap_rows > 0) {
@@ -3850,7 +3844,7 @@ std::string Executor::expert_cpu_description() const {
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::uint32_t state_at,
                        const Between* between) {
-    impl_->forward(sequence, tokens, logit_rows, {}, 0, state_at, between);
+    impl_->forward(sequence, tokens, logit_rows, {}, 0, state_at, {between});
 }
 
 std::uint32_t Executor::kept_tokens() const {

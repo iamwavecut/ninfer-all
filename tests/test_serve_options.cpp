@@ -208,16 +208,16 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "an invalid --prefill-stall-budget-ms was accepted");
     }
-    // Prompt interleaving: off by default, on with --interleave-prompts, off again with --no-.
-    failures += check(!parse({"ninfer-serve", "model.ninfer"}).interleave_prompts &&
-                          parse({"ninfer-serve", "model.ninfer", "--interleave-prompts"})
-                                  .interleave_prompts &&
-                          !parse({"ninfer-serve", "model.ninfer", "--interleave-prompts",
-                                  "--no-interleave-prompts"})
-                               .interleave_prompts &&
-                          make_engine_options(
-                              parse({"ninfer-serve", "model.ninfer", "--interleave-prompts"}))
-                              .interleave_prompts,
+    // Prompt interleaving: the Engine's choice by default, on with --interleave-prompts, off with
+    // --no-.
+    const auto interleaves = [](std::vector<std::string> arguments) {
+        return make_engine_options(parse(std::move(arguments))).interleave_prompts;
+    };
+    failures += check(interleaves({"ninfer-serve", "model.ninfer"}) == std::nullopt &&
+                          interleaves({"ninfer-serve", "model.ninfer", "--interleave-prompts"}) ==
+                              true &&
+                          interleaves({"ninfer-serve", "model.ninfer", "--interleave-prompts",
+                                       "--no-interleave-prompts"}) == false,
                       "--interleave-prompts did not set or clear");
     // The peer-prefill span cap: off by default, at most the eight chunks of a span.
     failures += check(parse({"ninfer-serve", "model.ninfer"}).peer_prefill_span_chunks == 0 &&

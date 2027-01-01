@@ -161,6 +161,8 @@ struct ExecutorOptions {
     bool engram_read_ahead = true;
     // --interleave-prompts: prompt calls may pause between their blocks (Executor::Between).
     bool interleave_prompts = false;
+    // Their memory may cost a prompt step some of its chunks; without it such a start fails.
+    bool pauses_may_narrow = false;
     // Prompt calls may carry images (a model loaded with its vision tower): the prompt positions
     // an image's span takes at most, which size the tower's scratch. 0: text only.
     std::uint32_t image_cells = 0;

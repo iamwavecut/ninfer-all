@@ -153,9 +153,8 @@ struct ExecutorOptions {
     ExpertDiskReads expert_disk{};
     // --expert-map (ExpertDeliveryOptions::map).
     std::filesystem::path expert_map;
-    // --interleave-prompts: keep a prompt call's rows outside the shared workspace so nested work
-    // between its visits cannot overwrite them, and disable prompt spans so a step stays in one
-    // chunk.
+    // Text prompt steps of kLendTokens tokens or more may pause between their visits
+    // (Executor::Between).
     bool interleave_prompts = false;
 };
 
@@ -286,8 +285,8 @@ public:
     //
     // `between`, when non-null, is called after each main visit of a plain-text prompt step
     // (except its last) with the share of the step's visits that visit completes. It may run other
-    // sequences' work, of kept_tokens() tokens a call at most; not `sequence`'s. The prompt's rows
-    // and masks survive that work, and the step continues after the callback.
+    // sequences' work, of kept_tokens() tokens a call at most; not `sequence`'s. The step keeps
+    // its rows in memory the expert cache lends it; one it lends none to runs without pausing.
     using Between = std::function<void(double share)>;
     // The fewest tokens of a prompt step that pauses between its visits.
     static constexpr std::uint32_t kLendTokens = 512;

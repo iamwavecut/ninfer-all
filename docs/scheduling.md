@@ -196,114 +196,76 @@ arrival order ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/doc
 
 ### Interleaving a long prompt
 
-`ninfer-serve --interleave-prompts` (off by default) lets a prompt step pause between its layers
-so that the other requests run there, instead of waiting out the whole step. Mistral 5,
-DeepSeek-V4.1, Flint, Gemma 4, Inkling 2 and Hy4-Flash pause, on one device with host or disk
-experts (`--expert-residency host` or `disk`) and two or more requests (`--max-concurrency`). All but
-Hy4-Flash, whose KV caches are fixed, do so beside an elastic expert cache on a device whose driver
-maps virtual memory (VMM). Every family accepts `--spec none` and the context
-lookup it has (`--lookup-ngram`); Mistral 5 and Gemma 4 also accept their own drafts (`--spec mtp`),
-and DeepSeek-V4.1 its DSpark drafter (`--spec dspark`).
+A prompt step of host or disk experts can take seconds. So that the other requests do not wait it
+out, the step pauses between its layers and they run there. This is on by default wherever it can
+run: Mistral 5, DeepSeek-V4.1, Flint, Gemma 4 26B-A4B, Inkling 2 and Hy4-Flash, on one device with
+host or disk experts (`--expert-residency host` or `disk`) and two or more requests
+(`--max-concurrency`), where the driver maps virtual memory (VMM). `--no-interleave-prompts` turns
+it off.
 
-Startup refuses the option for the other families, for `--expert-residency device`, a fixed
-`--expert-cache-mib`, `--kv-page-budget`, sealed KV (`--kv-dtype sk4v4`, `sk4v2` or `sk2v2`),
-`--max-concurrency 1`, pipeline stages and `--tensor-parallel`. It also refuses dense Gemma 4 (31B),
-masked-block Gemma 4 drafters, shared context on Flint, Gemma 4 and Inkling 2, the DSpine drafter on
-Flint and DeepSeek-V4.1, Inkling 2's drafters (DSpark, DSpine, DFlash2, EAGLE-3) and LoopCD, and
-DFly2 on Hy4-Flash. Gemma 4, Flint, Inkling 2 and Hy4-Flash run prompt steps in single chunks while
-the option is on (Mistral 5 and DeepSeek-V4.1 keep their prompt spans), and Inkling 2 pauses between
-its main visits. Prompts carrying images or video do not pause on any family.
+Elsewhere the server runs prompt steps without pauses, and `--interleave-prompts` refuses to start
+with the reason: other models, `--expert-residency device`, `--expert-cache-mib`,
+`--kv-page-budget`, pipeline stages and `--tensor-parallel`; sealed KV (`--kv-dtype sk4v4`, `sk4v2`
+or `sk2v2`) on Mistral 5, Flint and Inkling 2; the DSpine drafter on Flint and DeepSeek-V4.1; and
+Gemma 4's masked-block drafters. Prompts carrying images or video never pause.
 
-A step of 512 tokens or more pauses while another request is generating. Alone, only Mistral 5 and
-DeepSeek-V4.1 pause, when a step is wider than the tokens their memory keeps reserved. Between two
-layers the
-scheduler admits a waiting request when the memory left beside the paused step can hold its prompt
-KV, advances the shortest eligible active plain-text prompt (at most 8,192 tokens left) by up to
-the executor's between-step limit (at most 2,048 tokens), and runs the decode rounds the layers so
-far have earned; a prompt step that pauses therefore runs alone instead of in a shared prompt
-pass. Mistral 5 and DeepSeek-V4.1 keep a paused step's rows in memory borrowed from the expert cache,
-and the work between its layers uses the workspace kept reserved for decoding; Gemma 4, Flint, Inkling 2 and
-Hy4-Flash keep their paused prompt rows in dedicated buffers and restage their tokens and
-positions, rebuilding masks where needed, after each pause. A prompt step that cannot borrow its
-memory runs through without pausing and pays the decode rounds it skipped later, one per loop
-iteration. If a pause-time decode round is refused for lack of headroom, the step still pauses but
-owes that round and pays it later. Prompts carrying images or video run on the normal prefill
-schedule and do not owe decode rounds. With the option off nothing changes.
+The decoding requests keep the rounds they have without the pauses. A prompt step waits for its
+decode rounds as any step does, and the rounds that run inside it count towards those before the
+next. A step of 512 tokens or more pauses while another request is generating. A step of more than
+2,048 tokens (more than one prompt chunk on DeepSeek-V4.1) also pauses while its request runs alone,
+so a request that comes meanwhile does not wait for its end. Short prompts run together in one pass
+of up to one chunk, which does not pause. While another request is generating, only prompts with at
+most 2,048 tokens left join it. The log says at startup whether prompts pause. At a pause the
+scheduler
 
-On an RTX 3090 at 350 W (Linux, CUDA 13.4, GCC 16.2.1), Mistral 5 Nano 95B-A7B Preview
-UD-Q8_K_XL with host experts, `--max-concurrency 2 --max-context 524288`, the default MTP drafts,
-temperature 0: one
-78,525-token prompt with three short chats arriving at 5%, 45% and 85% of its alone first-token time
-(1.0, 8.9 and 16.8 s in these runs), three rounds, a fresh server for each run:
+- admits a waiting request, where the memory beside the paused step holds its prompt's KV;
+- advances the shortest plain-text prompt with at most 8,192 tokens left, by up to 2,048 tokens,
+  after the decode rounds that such a step waits for anywhere, one a pause;
+- runs a decode round once the layers so far have earned one, and the step has run for at least
+  three times as long as the last round took. The time of other prompts at its pauses does not count.
 
-| | Short: first token, median (worst) | Long: finished, median (range) |
-|---|---:|---:|
-| Off | 12.4 s (19.1) | 21.1 s (21.05 to 21.13) |
-| On | 1.14 s (1.22) | 23.8 s (23.8 to 23.9) |
-| Long prompt alone | - | 20.5 s (20.4 to 20.5) |
+So decode rounds lengthen a step by a third at most, and another prompt's step adds its own time and
+that of its rounds. The paused step keeps its rows and its workspace in memory that it borrows from
+the expert cache, and a step that cannot borrow it runs through without pausing. With one request the
+pauses cost at most 1 % of the first token's time. Where the memory for the pauses would narrow a
+prompt step or refuse the start, the server starts without them; `--interleave-prompts` keeps them
+and takes the narrower step.
 
-With the option on, the long reply matched the run without company in all three rounds, and the
-short replies matched the stock ones. The long prompt finished 2.7 s later for the three short
-chats (23.8 against 21.1 s). A long prompt that arrived while another request was already decoding
-also got the alone reply.
+On an RTX 3090 at its stock 350 W (PCIe 4.0 x16, Linux, CUDA 12.9, experts in RAM, `--max-concurrency 2
+--max-context 32768`, default drafts, greedy), seconds without and with the pauses, the mean of two
+servers each in the order ABBA. The long prompts have 10,800 to 14,600 tokens, the same text for
+every model. Three short chats arrive at 5 %, 45 % and 85 % of the long prompt's time.
 
-On the same RTX 3090, Gemma 4 26B-A4B QAT-Q4_0 (`--max-context 32768 --max-concurrency 2
---expert-residency host`, fresh server per arm), a 19,446-token prompt arrived while a chat capped
-at 300 tokens was already decoding. With `--spec none`, the longest gap between the chat's streamed
-tokens fell from 326 ms without interleaving to 38 ms with it; the chat took 3.90 vs 4.04 s and the
-long prompt's first token came at 4.06 vs 4.08 s. With `--spec mtp --draft-tokens 2 --kv-dtype int8`,
-the longest gap fell from 237 ms to 26 ms (chat 1.67 vs 1.86 s, long first token 3.50 vs 3.52 s),
-and the long reply matched the alone run. Gemma 4's 2,048-token steps already let a short chat in
-between steps when the option is off; the flag's pause path smooths an active decoder's stream when
-a long prompt arrives.
+| Model | Longest pause in a running chat | First short chat: first token | Long prompt beside three short chats: first token | Long prompt alone: first token |
+|---|---:|---:|---:|---:|
+| Mistral 5 Nano OrbitQuant STQ 3-bit | 0.53 → 0.10 | 2.26 → 0.16 | 2.34 → 2.63 | 2.25 → 2.26 |
+| Flint UD-Q4_K_XL | 0.20 → 0.04 | 1.41 → 0.12 | 1.46 → 1.71 | 1.42 → 1.43 |
+| Gemma 4 26B-A4B QAT Q4_0 | 0.25 → 0.07 | 0.40 → 0.40 | 2.10 → 2.11 | 1.84 → 1.85 |
+| Inkling 2 Mini UD-IQ4_XS | 0.56 → 0.09 | 0.98 → 0.97 | 4.48 → 4.48 | 3.21 → 3.21 |
+| Hy4.1-flash OrbitQuant STQ 2.4-bit | 1.22 → 0.41 | 7.26 → 0.70 | 7.44 → 9.56 | 7.06 → 7.07 |
 
-On the same card, Flint 39.8B-A2.5B UD-Q4_K_XL (`--max-context 32768 --max-concurrency 2
---expert-residency host`), a 14.5k-token prompt arrived while a 300-token chat was already decoding.
-With `--spec none`, the chat's longest token gap fell from 1.96 s without interleaving to 0.15 s
-with it (chat 3.86 vs 3.99 s, long first token 3.34 vs 3.47 s). With default context-lookup
-drafting, the gap fell from 1.93 s to 0.15 s (chat 3.81 vs 3.97 s, long first token 3.31 vs 3.47 s);
-the long reply matched the alone run in both. Flint's short-chat-only arms are not a parity check:
-concurrent prompt rows change its rounding, so the harness uses `--busy-only` there too.
+The long prompt pays for the short ones: its first token came up to 28 % later. On Gemma 4 and
+Inkling 2 a short chat already joins between the 2,048-token chunks, so only a running chat's pauses
+change. Every text was the same with and without the pauses.
 
-On the same card, Inkling 2 Mini UD-Q8_K_XL (`--max-context 32768 --max-concurrency 2
---expert-residency host --spec none`), a 16,115-token prompt arrived while a 300-token chat was
-already decoding. The chat's longest token gap fell from 0.604 s without interleaving to 0.096 s
-with it (chat 8.11 vs 8.08 s, long first token 7.74 vs 7.74 s). With `--lookup-ngram 8`, the gap
-fell from 0.607 s to 0.096 s (chat 7.18 vs 7.36 s, long first token 7.69 vs 7.66 s); the long reply
-matched the alone run in both. The flag pauses between Inkling 2's 48 main visits; its short-chat
-arms also need `--busy-only` because concurrent prompts change its replies.
+Eight requests at once (`--max-concurrency 8 --max-context 65536`, the same card): a chat writes 400
+tokens while the prompts of a row arrive within two seconds. Seconds without and with the pauses:
 
-On the same card, Hy4.1-flash OrbitQuant 2-bit (`--ngram-table <Engram> --max-context 32768
---max-concurrency 2 --expert-residency host --spec none`), a 14,499-token prompt arrived while a
-300-token chat was already decoding. The chat's longest token gap fell from 9.42 s without
-interleaving to 0.73 s with it (chat 17.55 vs 22.69 s, long first token 15.3 vs 20.5 s); the long
-reply matched the alone run. With `--lookup-ngram 8`, the gap fell from 9.42 s to 0.75 s (chat 17.56
-vs 22.91 s, long 15.2 vs 20.5 s); the long wording differed by one word between the alone and busy
-arms even with interleaving off, so that arm's parity is model concurrency nondeterminism, not a
-pause failure. On a second RTX 3090 the gap fell from 8.94 to 0.17 s (`--spec none`, 12 thousand
-prompt tokens, chat 17.3 vs 19.8 s, long first token 14.0 vs 16.6 s); there too the long reply
-beside the chat was worded differently from the alone one, the same with the option off and on.
+| Model | Prompts beside the chat | Chat: whole answer | Chat: longest pause | Short prompts: mean first token | Long prompt: first token |
+|---|---|---:|---:|---:|---:|
+| Mistral 5 Nano | a long one of 30,000 tokens and six of about 3,900 | 12.41 → 4.60 | 2.06 → 0.14 | 5.88 → 5.36 | 15.02 → 14.80 |
+| | a long one and twelve of about 600 | 14.79 → 8.12 | 3.09 → 1.87 | 8.95 → 3.69 | 11.82 → 14.00 |
+| | eight of about 3,900 | 11.00 → 4.50 | 2.04 → 0.13 | 6.85 → 7.33 | |
+| | twelve of about 600 | 8.26 → 8.09 | 1.55 → 1.47 | 3.86 → 3.69 | |
+| Flint | a long one of 30,000 tokens and six of about 3,900 | 8.03 → 4.93 | 1.95 → 0.07 | 1.75 → 2.06 | 10.42 → 10.20 |
+| | a long one and twelve of about 600 | 3.70 → 2.56 | 0.34 → 0.27 | 1.49 → 1.02 | 6.88 → 7.21 |
+| | eight of about 3,900 | 6.85 → 4.94 | 0.45 → 0.05 | 3.19 → 3.71 | |
+| | twelve of about 600 | 3.92 → 3.96 | 0.44 → 0.44 | 0.99 → 1.02 | |
 
-On that card, at 350 W, DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_M (`--ngram-table <Engram>
---max-context 32768 --max-concurrency 2 --expert-residency disk`, 125 GB of RAM for 117 GiB of
-weights), one run an arm: a 12,203-token prompt, which this family reads in one step, arrived while
-a 900-token chat was already decoding. The long reply matched the alone run in every arm.
-
-| | Longest gap in the chat | Chat finished | Long prompt: first token |
-|---|---:|---:|---:|
-| `--spec dspark`, off | 11.83 s | 37.4 s | 23.4 s |
-| `--spec dspark`, on | 0.81 s | 40.0 s | 27.4 s |
-| `--spec none`, off | 11.58 s | 44.9 s | 18.7 s |
-| `--spec none`, on | 0.58 s | 46.8 s | 21.0 s |
-
-Three short chats that arrived during the read got their first token after 1.6 to 1.9 s with the
-option on and after 7.4 to 12.4 s with it off (`--spec none`), and the long prompt finished in 19.4
-instead of 14.7 s.
-
-The scheduler runs the decode rounds it owes before a prompt step. With the option on, it runs them
-between the step's layers instead. A chat short enough to end within those rounds therefore
-finishes later with the option on: with DSpark, a 300-token chat took 16.7 instead of 7.8 s, and its
-longest gap was 0.65 instead of 0.30 s.
+The chat finishes up to 2.7 times as fast. Its rounds take time from the prompts, whose first tokens
+come up to 18 % later in some rows and up to 59 % sooner in others. With the pauses the seven prompts
+of a model's first row answer as they do alone. Without them one of seven differs on Nano and three
+on Flint: where a prompt is cut to fit a pass, its sums round differently.
 
 ### No waiting requests
 

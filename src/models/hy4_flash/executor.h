@@ -81,8 +81,8 @@ struct ExecutorOptions {
     qwen4_exp::NgramReadOptions engram_read;
     // The most prompt positions of an image (0: the vision tower is not used).
     std::uint32_t image_cells = 0;
-    // --interleave-prompts: keep the paused prompt's residual streams and Engram rows outside the
-    // shared workspace buffers, and disable prompt spans so a step stays in one chunk.
+    // Text prompt steps of kLendTokens tokens or more may pause between their blocks
+    // (Executor::Between).
     bool interleave_prompts = false;
 };
 
@@ -171,8 +171,8 @@ public:
     //
     // `between`, when non-null, is called after each block of a plain-text prompt step (except the
     // last) with the share of the step's blocks that block completes. It may run other sequences'
-    // work, of kept_tokens() tokens a call at most; not `sequence`'s. The prompt's residual streams
-    // and Engram rows survive that work, and the step continues after the callback.
+    // work, of kept_tokens() tokens a call at most; not `sequence`'s. The step keeps its rows in
+    // memory the expert cache lends it; one it lends none to runs without pausing.
     using Between = std::function<void(double share)>;
     // The fewest tokens of a prompt step that pauses between its blocks.
     static constexpr std::uint32_t kLendTokens = 512;

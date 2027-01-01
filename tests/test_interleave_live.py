@@ -1,13 +1,13 @@
-"""Check --interleave-prompts on a real model: short chats that arrive during a long prompt read.
+"""Check prompt interleaving on a real model: short chats that arrive during a long prompt read.
 
 One long prompt at t=0 and three short chats arriving at 5%, 45% and 85% of the long prompt's
-first-token time (measured alone), on a fresh server per arm: with --interleave-prompts, without
-it (stock), and the long prompt alone; plus an arm where the long prompt arrives while another
-request is already decoding. Greedy, temperature 0.
+first-token time (measured alone), on a fresh server per arm: as the server runs by default, with
+--no-interleave-prompts, and the long prompt alone; plus an arm where the long prompt arrives while
+another request is already decoding. Greedy, temperature 0.
 
 With the option on, each short chat must reach its first token while the long prompt is still
 reading, and the long reply must equal the one the prompt gets alone. With the option off, the
-short chats wait out the long read, as stock does. The long prompt may finish later with the
+short chats wait out the long read. The long prompt may finish later with the
 option on, as it shares the engine with the short chats; by how much is reported.
 
 Starts and stops its own loopback servers. Arguments after -- go to them. Needs a model whose
@@ -37,6 +37,7 @@ SUBJECTS = "pump fan router valve sensor battery printer antenna boiler lamp".sp
 EVENTS = ["was replaced after a leak", "restarted twice during the night",
           "passed its yearly inspection", "reported a wrong temperature",
           "ran for nine days without a fault", "needs a new cable before winter"]
+OFF = ("--no-interleave-prompts",)
 SHORT_AT = (1.0, 9.0, 17.0)
 SHORT_FRACTIONS = (0.05, 0.45, 0.85)  # of the long prompt's first-token time, alone
 QUESTIONS = ("Explain in one short sentence why the sky is blue.",
@@ -258,8 +259,8 @@ def main():
         doc = f"[round {n} {args.seed}]\n" + document(args.doc_chars, f"{args.seed} {n}")
         alone = arm(server, "alone", n, doc, ())
         if args.busy_only:
-            busy_off = busy_arm(server, n, doc, (), "busy-off", args.chat_tokens)
-            busy = busy_arm(server, n, doc, ("--interleave-prompts",), "busy", args.chat_tokens)
+            busy_off = busy_arm(server, n, doc, OFF, "busy-off", args.chat_tokens)
+            busy = busy_arm(server, n, doc, (), "busy", args.chat_tokens)
             arms = {"alone": alone, "busy_off": busy_off, "busy": busy}
             results["rounds"].append(arms)
             (args.output_dir / "results.json").write_text(json.dumps(results, indent=1))
@@ -281,10 +282,10 @@ def main():
         # can have finished reading on a faster card too.
         scale = max(2.0, alone["long"]["ttft"])
         short_at = tuple(round(scale * f, 2) for f in SHORT_FRACTIONS)
-        off = arm(server, "off", n, doc, (), short_at)
-        on = arm(server, "on", n, doc, ("--interleave-prompts",), short_at)
-        busy_off = busy_arm(server, n, doc, (), "busy-off", args.chat_tokens)
-        busy = busy_arm(server, n, doc, ("--interleave-prompts",), "busy", args.chat_tokens)
+        off = arm(server, "off", n, doc, OFF, short_at)
+        on = arm(server, "on", n, doc, (), short_at)
+        busy_off = busy_arm(server, n, doc, OFF, "busy-off", args.chat_tokens)
+        busy = busy_arm(server, n, doc, (), "busy", args.chat_tokens)
         arms = {"off": off, "on": on, "alone": alone, "busy": busy, "busy_off": busy_off,
                 "short_at": short_at}
         results["rounds"].append(arms)
@@ -295,7 +296,7 @@ def main():
                      f"round {n + 1}: the long reply with interleaving equals the one alone")
         report.check(max(shorts_on) < 0.35 * off["short0"]["ttft"],
                      f"round {n + 1}: the short chats reach their first token while the long prompt "
-                     f"reads: worst {max(shorts_on):.2f} s, stock {min(shorts_off):.2f} to "
+                     f"reads: worst {max(shorts_on):.2f} s, without interleaving {min(shorts_off):.2f} to "
                      f"{max(shorts_off):.2f} s (the first {off['short0']['ttft']:.2f} s) "
                      f"(arrivals {short_at})")
         early = [on[f"short{i}"]["at"] + on[f"short{i}"]["ttft"] < on["long"]["ttft"]
@@ -312,7 +313,7 @@ def main():
                      f"round {n + 1}: the long prompt finishes in {on['long']['total']:.1f} s "
                      f"with interleaving against {off['long']['total']:.1f} s without it")
         report.check(all(same(on[f"short{i}"], off[f"short{i}"]) for i in range(3)),
-                     f"round {n + 1}: the short replies with interleaving equal the stock ones")
+                     f"round {n + 1}: the short replies with interleaving equal the ones without it")
         report.check(same(busy["long"], alone["long"]) and
                      busy["long"]["at"] < busy["chat"]["at"] + busy["chat"]["total"] and
                      busy["chat"]["total"] < 0.35 * busy["long"]["ttft"],

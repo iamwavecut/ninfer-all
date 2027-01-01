@@ -419,13 +419,11 @@ including 972 MiB of workspace and 352 MiB of sequence storage. With
 whole-layer banks of 1,337 MiB and a cache of as many experts as fit, and the host pins 13.1 GiB
 for the routed experts; `disk` reads them from the artifact through the OS page cache.
 
-With `--interleave-prompts`, Inkling 2 on one device beside an elastic expert cache
-(`--expert-residency host` or `disk`, without `--expert-cache-mib`) pauses its prompt steps
-between its main visits so other requests can run there. It needs `--max-concurrency` at least 2
-and supports `--spec none` or context lookup (`--lookup-ngram`); DSpark, DSpine, DFlash2, EAGLE-3,
-LoopCD, sealed KV, `--kv-page-budget`, device experts, shared context and multi-device runs are
-refused at startup. Prompt spans stay off while the option is on, and image prompts do not pause
-([execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+On one device with host or disk experts and `--max-concurrency` 2 or more, a prompt step pauses
+between its visits, so that the other requests run there ([execution
+behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+`--no-interleave-prompts` turns the pauses off. Image prompts, and runs with sealed KV,
+`--expert-cache-mib` or `--kv-page-budget`, read their steps without pauses.
 
 ### Drafts with several slots
 
