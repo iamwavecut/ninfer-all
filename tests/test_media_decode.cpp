@@ -239,11 +239,12 @@ void expect_invalid_media(const std::function<void()>& decode, std::string_view 
 }
 
 // Every listed container and video codec, two of them beside an audio track that no decoder
-// reads, yields the six solid frames of the clip.
+// reads and one with the color matrix of HD video, yields the six solid frames of the clip.
 void test_listed_video_formats() {
     namespace decode = ninfer::media::decode;
-    for (const std::string_view name : {"h264-aac.mp4", "hevc.mov", "mpeg4.mp4", "av1-opus.webm",
-                                        "vp8.webm", "vp9.mkv", "animation.gif"}) {
+    for (const std::string_view name :
+         {"h264-aac.mp4", "h264-bt709.mp4", "hevc.mov", "mpeg4.mp4", "av1-opus.webm", "vp8.webm",
+          "vp9.mkv", "animation.gif"}) {
         const std::vector<std::uint8_t> bytes = read_fixture(name);
         const decode::VideoInfo info =
             decode::inspect_video(bytes, {}, 6.0, 1, 64, decode::FrameSpacing::Floor);
@@ -291,6 +292,38 @@ void test_listed_image_formats() {
         expect_pixel(lossy, quadrant % 2 == 0 ? 16 : 48, quadrant < 2 ? 12 : 36,
                      quadrant_colors[static_cast<std::size_t>(quadrant)], lossy_tolerance,
                      "lossy WebP");
+    }
+}
+
+// A video without chroma stores black as 16 and white as 235, as one with chroma does.
+void test_gray_video() {
+    namespace decode          = ninfer::media::decode;
+    const decode::Video video = decode::decode_video(read_fixture("hevc-gray.mov"), {}, 6.0, 1, 1);
+    if (video.frames.empty()) { throw std::runtime_error("hevc-gray.mov: no frame"); }
+    expect_pixel(video.frames.front(), 8, 24, {0, 0, 0}, 0, "hevc-gray.mov");
+    expect_pixel(video.frames.front(), 56, 24, {255, 255, 255}, 0, "hevc-gray.mov");
+}
+
+// A 4:2:0 JPEG of an odd size has one chroma sample for four pixels, the last of a row or column for
+// fewer. The colors between the samples are Pillow 12's, whose libjpeg interpolates them.
+void test_chroma_interpolation() {
+    namespace decode          = ninfer::media::decode;
+    const decode::Image image = decode::decode_image(read_fixture("stripes.jpg"), {});
+    if (image.width != 31 || image.height != 23) {
+        throw std::runtime_error("stripes.jpg: decoded dimensions mismatch");
+    }
+    struct Sample {
+        int x, y;
+        std::array<int, 3> color;
+    };
+    constexpr std::array<Sample, 12> samples = {{
+        {0, 0, {224, 30, 20}},     {3, 0, {91, 17, 132}},     {30, 0, {122, 51, 171}},
+        {15, 5, {117, 12, 94}},    {29, 5, {45, 27, 197}},    {2, 10, {138, 52, 87}},
+        {29, 10, {70, 24, 184}},   {0, 11, {148, 127, 36}},   {30, 11, {158, 99, 183}},
+        {14, 16, {69, 162, 71}},   {3, 22, {132, 96, 134}},   {29, 22, {189, 55, 188}},
+    }};
+    for (const Sample& sample : samples) {
+        expect_pixel(image, sample.x, sample.y, sample.color, 3, "stripes.jpg");
     }
 }
 
@@ -818,6 +851,8 @@ int main() {
         test_trimmed_video();
         test_display_matrix();
         test_listed_image_formats();
+        test_gray_video();
+        test_chroma_interpolation();
         test_listed_netpbm_formats();
         test_transparent_pictures();
         test_exif_orientation(read_fixture("pixels.png"));

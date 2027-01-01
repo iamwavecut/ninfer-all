@@ -6,8 +6,10 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/display.h>
 #include <libavutil/error.h>
+#include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -220,30 +222,156 @@ int read_packet(void* opaque, std::uint8_t* output, int size) {
     return static_cast<int>(amount);
 }
 
-class AvImageBuffer {
-public:
-    AvImageBuffer(int width, int height, AVPixelFormat format) {
-        constexpr int alignment = 64;
-        const int rc =
-            av_image_alloc(data_.data(), linesize_.data(), width, height, format, alignment);
-        if (rc == AVERROR(ENOMEM)) { throw std::bad_alloc(); }
-        if (rc < 0) {
-            throw std::runtime_error("failed to allocate media conversion buffer: " + av_error(rc));
+struct FrameDeleter {
+    void operator()(AVFrame* frame) const noexcept { av_frame_free(&frame); }
+};
+
+using FramePtr = std::unique_ptr<AVFrame, FrameDeleter>;
+
+FramePtr allocate_frame(int width, int height, int format) {
+    FramePtr frame(av_frame_alloc());
+    if (frame == nullptr) { throw std::bad_alloc(); }
+    frame->width  = width;
+    frame->height = height;
+    frame->format = format;
+    const int rc  = av_frame_get_buffer(frame.get(), 0);
+    if (rc == AVERROR(ENOMEM)) { throw std::bad_alloc(); }
+    if (rc < 0) {
+        throw std::runtime_error("failed to allocate media conversion buffer: " + av_error(rc));
+    }
+    return frame;
+}
+
+// A planar frame of width x height, which a whole number of chroma samples covers, from one of an
+// odd size: the last column and row of its luma and alpha repeat. swscale stretches the chroma
+// planes over the size it is given, and over an odd one every color lands beside its place.
+FramePtr whole_chroma(const AVFrame* frame, const AVPixFmtDescriptor& descriptor, int width,
+                      int height) {
+    FramePtr whole = allocate_frame(width, height, frame->format);
+    for (int plane = 0; plane < 4 && frame->data[plane] != nullptr; ++plane) {
+        const bool chroma = plane == 1 || plane == 2;
+        const int bytes   = av_image_get_linesize(static_cast<AVPixelFormat>(frame->format),
+                                                  chroma ? width : frame->width, plane);
+        const int padded =
+            av_image_get_linesize(static_cast<AVPixelFormat>(frame->format), width, plane);
+        if (bytes <= 0 || padded < bytes) {
+            throw std::runtime_error("failed to measure a media frame's rows");
+        }
+        const int rows = chroma ? height >> descriptor.log2_chroma_h : height;
+        const int last = chroma ? rows - 1 : frame->height - 1;
+        const int step = descriptor.comp[plane].step;
+        for (int y = 0; y < rows; ++y) {
+            std::uint8_t* row =
+                whole->data[plane] + static_cast<std::ptrdiff_t>(y) * whole->linesize[plane];
+            std::memcpy(row,
+                        frame->data[plane] + static_cast<std::ptrdiff_t>(std::min(y, last)) *
+                                                 frame->linesize[plane],
+                        static_cast<std::size_t>(bytes));
+            for (int x = bytes; x < padded; x += step) {
+                std::memcpy(row + x, row + x - step, static_cast<std::size_t>(step));
+            }
         }
     }
+    return whole;
+}
 
-    ~AvImageBuffer() { av_freep(data_.data()); }
+// swscale's conversion of whole frames to RGB, kept between the frames of one video. Chroma planes
+// are interpolated, as libjpeg and libwebp do for Pillow; without SWS_ACCURATE_RND swscale takes a
+// shortcut that repeats their samples. The frame's own matrix and range apply: HD video has
+// BT.709's, and the default is BT.601's.
+class RgbConverter {
+public:
+    RgbConverter() = default;
+    ~RgbConverter() { sws_freeContext(context_); }
 
-    AvImageBuffer(const AvImageBuffer&)            = delete;
-    AvImageBuffer& operator=(const AvImageBuffer&) = delete;
+    RgbConverter(const RgbConverter&)            = delete;
+    RgbConverter& operator=(const RgbConverter&) = delete;
 
-    [[nodiscard]] std::uint8_t* const* data() const noexcept { return data_.data(); }
-
-    [[nodiscard]] const int* linesize() const noexcept { return linesize_.data(); }
+    // The frame as `destination` (RGB24 or RGBA), at least as large as the frame.
+    FramePtr convert(const AVFrame* frame, AVPixelFormat destination) {
+        const AVPixFmtDescriptor* descriptor =
+            av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+        if (descriptor == nullptr) { throw_invalid_media("media has an unknown pixel format"); }
+        int width  = frame->width;
+        int height = frame->height;
+        FramePtr padded;
+        if ((descriptor->flags & AV_PIX_FMT_FLAG_PLANAR) != 0) {
+            const int columns = (1 << descriptor->log2_chroma_w) - 1;
+            const int rows    = (1 << descriptor->log2_chroma_h) - 1;
+            width             = (width + columns) & ~columns;
+            height            = (height + rows) & ~rows;
+            if (width != frame->width || height != frame->height) {
+                padded = whole_chroma(frame, *descriptor, width, height);
+            }
+        }
+        prepare({width, height, frame->format, destination, frame->colorspace, frame->color_range});
+        FramePtr rgb = allocate_frame(width, height, destination);
+        const int rc = sws_scale_frame(context_, rgb.get(), padded ? padded.get() : frame);
+        if (rc == AVERROR(ENOMEM)) { throw std::bad_alloc(); }
+        if (rc < 0) {
+            throw std::runtime_error("failed to convert media frame to RGB: " + av_error(rc));
+        }
+        // swscale copies 8-bit gray as it is, black at 16 and white at 235 in most video.
+        if (frame->format == AV_PIX_FMT_GRAY8 && frame->color_range == AVCOL_RANGE_MPEG) {
+            for (int y = 0; y < height; ++y) {
+                std::uint8_t* row = rgb->data[0] + static_cast<std::ptrdiff_t>(y) * rgb->linesize[0];
+                std::transform(row, row + std::ptrdiff_t{3} * width, row, [](int value) {
+                    return static_cast<std::uint8_t>(
+                        std::clamp(((value - 16) * 255 + 109) / 219, 0, 255));
+                });
+            }
+        }
+        return rgb;
+    }
 
 private:
-    std::array<std::uint8_t*, 4> data_{};
-    std::array<int, 4> linesize_{};
+    struct Conversion {
+        int width = 0, height = 0, source = 0, destination = 0, colorspace = 0, range = 0;
+        bool operator==(const Conversion&) const = default;
+    };
+
+    void prepare(const Conversion& next) {
+        if (context_ != nullptr && next == conversion_) { return; }
+        sws_freeContext(context_);
+        context_ = sws_alloc_context();
+        if (context_ == nullptr) { throw std::bad_alloc(); }
+        const auto set = [&](const char* name, std::int64_t value) {
+            if (av_opt_set_int(context_, name, value, 0) < 0) {
+                throw std::runtime_error(std::string("swscale has no option ") + name);
+            }
+        };
+        set("srcw", next.width);
+        set("srch", next.height);
+        set("dstw", next.width);
+        set("dsth", next.height);
+        set("sws_flags",
+            SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT | SWS_FULL_CHR_H_INP);
+        set("threads", 4);
+        if (av_opt_set_pixel_fmt(context_, "src_format", static_cast<AVPixelFormat>(next.source),
+                                 0) < 0 ||
+            av_opt_set_pixel_fmt(context_, "dst_format",
+                                 static_cast<AVPixelFormat>(next.destination), 0) < 0 ||
+            sws_init_context(context_, nullptr, nullptr) < 0) {
+            throw std::runtime_error("failed to create media color converter");
+        }
+        int* source_table      = nullptr;
+        int* destination_table = nullptr;
+        int source_range = 0, destination_range = 0, brightness = 0, contrast = 0, saturation = 0;
+        if (sws_getColorspaceDetails(context_, &source_table, &source_range, &destination_table,
+                                     &destination_range, &brightness, &contrast,
+                                     &saturation) >= 0) {
+            // swscale takes a gray source for full range, which a video's luma plane need not be.
+            if (next.range == AVCOL_RANGE_JPEG) { source_range = 1; }
+            if (next.range == AVCOL_RANGE_MPEG) { source_range = 0; }
+            (void)sws_setColorspaceDetails(context_, sws_getCoefficients(next.colorspace),
+                                           source_range, destination_table, destination_range,
+                                           brightness, contrast, saturation);
+        }
+        conversion_ = next;
+    }
+
+    SwsContext* context_ = nullptr;
+    Conversion conversion_;
 };
 
 std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
@@ -434,29 +562,22 @@ public:
             av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
         const bool alpha =
             descriptor != nullptr && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
-        const AVPixelFormat destination_format = alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
-        AvImageBuffer converted(width, height, destination_format);
-        sws_ = sws_getCachedContext(sws_, width, height, static_cast<AVPixelFormat>(frame->format),
-                                    width, height, destination_format, SWS_POINT, nullptr, nullptr,
-                                    nullptr);
-        if (sws_ == nullptr) { throw std::runtime_error("failed to create media color converter"); }
-        const int rows = sws_scale(sws_, frame->data, frame->linesize, 0, height, converted.data(),
-                                   converted.linesize());
-        if (rows != height) { throw std::runtime_error("failed to convert media frame to RGB"); }
+        const FramePtr converted =
+            colors_.convert(frame, alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24);
         const std::size_t pixels = static_cast<std::size_t>(width) * height;
         out.rgb.resize(pixels * 3);
         if (!alpha) {
             const std::size_t row_bytes = static_cast<std::size_t>(width) * 3;
             for (int y = 0; y < height; ++y) {
                 std::memcpy(out.rgb.data() + static_cast<std::size_t>(y) * row_bytes,
-                            converted.data()[0] +
-                                static_cast<std::size_t>(y) * converted.linesize()[0],
+                            converted->data[0] +
+                                static_cast<std::ptrdiff_t>(y) * converted->linesize[0],
                             row_bytes);
             }
         } else {
             for (int y = 0; y < height; ++y) {
                 const std::uint8_t* source =
-                    converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0];
+                    converted->data[0] + static_cast<std::ptrdiff_t>(y) * converted->linesize[0];
                 std::uint8_t* destination =
                     out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
                 for (int x = 0; x < width; ++x) {
@@ -473,13 +594,15 @@ public:
 
 private:
     void cleanup() noexcept {
-        sws_freeContext(sws_);
-        sws_ = nullptr;
         av_frame_free(&frame_);
         av_packet_free(&packet_);
         avcodec_free_context(&codec_);
         if (format_ != nullptr) { avformat_close_input(&format_); }
-        if (io_ != nullptr) { avio_context_free(&io_); }
+        if (io_ != nullptr) {
+            // The buffer is the caller's to free, and may not be the one that it allocated.
+            av_freep(&io_->buffer);
+            avio_context_free(&io_);
+        }
     }
 
     AVFormatContext* format_ = nullptr;
@@ -488,7 +611,7 @@ private:
     AVPacket* packet_        = nullptr;
     AVFrame* frame_          = nullptr;
     AVStream* stream_        = nullptr;
-    SwsContext* sws_         = nullptr;
+    RgbConverter colors_;
     BufferCursor cursor_;
     int stream_index_                 = -1;
     std::uint64_t max_decoded_pixels_ = 0;

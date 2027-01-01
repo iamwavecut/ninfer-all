@@ -10,6 +10,8 @@ set -euo pipefail
 #   pixels:    one 4x2 image of eight distinct colors (PIXELS in the test)
 #   quadrants: one 64x48 image of four solid quadrants (QUADRANTS in the test)
 #   trimmed:   frames 3 to 5 of the clip, cut without encoding it again
+#   stripes:   one 31x23 image of stripes 3 pixels wide, red and blue above, green and magenta below
+#   gray:      one 64x48 luma plane, black (16) on its left half and white (235) on its right
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 ffmpeg=("${FFMPEG:-ffmpeg}" -hide_banner -loglevel error -y)
@@ -27,6 +29,13 @@ if kind == 'clip':
 elif kind == 'pixels':
     out.write(bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128,
                      1, 2, 3, 250, 251, 252, 7, 8, 9, 200, 150, 100]))
+elif kind == 'gray':
+    out.write(bytes([16] * 32 + [235] * 32) * 48)
+elif kind == 'stripes':
+    stripes = [(220, 30, 30), (30, 30, 220), (30, 190, 30), (210, 40, 210)]
+    for y in range(23):
+        for x in range(31):
+            out.write(bytes(stripes[(y >= 11) * 2 + x // 3 % 2]))
 else:
     quadrants = [(200, 40, 40), (40, 200, 40), (40, 40, 200), (200, 200, 40)]
     for y in range(48):
@@ -37,6 +46,7 @@ PY
 
 clip=(-f rawvideo -pix_fmt rgb24 -s 64x48 -r 6 -i -)
 tone=(-f lavfi -i 'sine=frequency=440:sample_rate=8000:duration=1' -shortest -ac 1 -b:a 16k)
+stripes=(-f rawvideo -pix_fmt rgb24 -s 31x23 -i -)
 pixels=(-f rawvideo -pix_fmt rgb24 -s 4x2 -i -)
 quadrants=(-f rawvideo -pix_fmt rgb24 -s 64x48 -i -)
 palette='split[a][b];[a]palettegen=max_colors=8:reserve_transparent=0:stats_mode=full[p];[b][p]paletteuse=dither=none'
@@ -45,8 +55,14 @@ palette='split[a][b];[a]palettegen=max_colors=8:reserve_transparent=0:stats_mode
 raw clip | "${ffmpeg[@]}" "${clip[@]}" "${tone[@]}" -c:v libx264 -crf 10 -pix_fmt yuv420p \
     -c:a aac "${bitexact[@]}" h264-aac.mp4
 "${ffmpeg[@]}" -ss 0.5 -i h264-aac.mp4 -an -c copy "${bitexact[@]}" trimmed.mp4
+raw clip | "${ffmpeg[@]}" "${clip[@]}" -vf scale=out_color_matrix=bt709:out_range=tv -c:v libx264 \
+    -crf 10 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
+    "${bitexact[@]}" h264-bt709.mp4
 raw clip | "${ffmpeg[@]}" "${clip[@]}" -c:v libx265 -crf 10 -pix_fmt yuv420p -tag:v hvc1 \
     -x265-params log-level=error "${bitexact[@]}" hevc.mov
+raw gray | "${ffmpeg[@]}" -f rawvideo -pix_fmt gray -color_range tv -s 64x48 -r 6 -i - -c:v libx265 \
+    -pix_fmt gray -color_range tv -tag:v hvc1 -x265-params lossless=1:range=limited:log-level=error \
+    "${bitexact[@]}" hevc-gray.mov
 raw clip | "${ffmpeg[@]}" "${clip[@]}" -c:v mpeg4 -q:v 2 -pix_fmt yuv420p "${bitexact[@]}" mpeg4.mp4
 raw clip | "${ffmpeg[@]}" "${clip[@]}" "${tone[@]}" -c:v libaom-av1 -crf 20 -b:v 0 -cpu-used 8 \
     -pix_fmt yuv420p -c:a libopus "${bitexact[@]}" av1-opus.webm
@@ -61,6 +77,9 @@ raw pixels | "${ffmpeg[@]}" "${pixels[@]}" -vf "$palette" "${bitexact[@]}" pixel
 raw quadrants | "${ffmpeg[@]}" "${quadrants[@]}" -c:v libx264 -crf 10 -pix_fmt yuv420p \
     "${bitexact[@]}" quadrants.mp4
 raw quadrants | "${ffmpeg[@]}" "${quadrants[@]}" -c:v libwebp -quality 90 "${bitexact[@]}" quadrants.webp
+
+raw stripes | "${ffmpeg[@]}" "${stripes[@]}" -c:v mjpeg -q:v 2 -pix_fmt yuvj420p -f image2 \
+    "${bitexact[@]}" stripes.jpg
 
 # Formats outside the list: a container, a codec in a listed container, and an image.
 raw clip | "${ffmpeg[@]}" "${clip[@]}" -c:v mjpeg -q:v 4 -pix_fmt yuvj420p "${bitexact[@]}" mjpeg.avi
