@@ -252,6 +252,9 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kBosExpertGuardHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
+           "  --interleave-prompts          let the other requests run between the layers\n"
+           "                                of a long prompt step (own-family MoE models with\n"
+           "                                host or disk experts on one GPU; default off)\n"
            "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
            "                                while a short peer prefills (0: off)\n"
            "  --prefill-stall-budget-ms N|round\n"
@@ -1101,6 +1104,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             if (options.decode_rounds_per_prefill > 4096) {
                 throw std::invalid_argument("--decode-rounds-per-prefill must be in [0,4096]");
             }
+            continue;
+        }
+        if (product::switch_option(arg, "interleave-prompts", [&](bool on) {
+                options.interleave_prompts = on;
+            })) {
             continue;
         }
         if (arg == "--peer-prefill-span-chunks") {

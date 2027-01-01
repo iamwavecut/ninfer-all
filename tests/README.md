@@ -354,6 +354,44 @@ boundary preservation. `--concurrency 8 --draft-tokens 15 --modes dflash2` exerc
 the largest draft and batch dimensions. A separate DFlash-capable artifact can use `--modes dflash`.
 The server is terminated on success or failure. An occupied test port causes the test to stop.
 
+## Prompt interleaving
+
+`tests/test_sequence_interleave.cpp` (`ninfer_sequence_interleave_test`) unit-tests the shared
+pause policy with mock executors: option-off callback construction, the `kLendTokens` and
+`kept_tokens()` thresholds, the 2,048-token between-step cap, `can_map()` headroom and `decode_owed`
+accounting, partial `share_paused` accounting, nested decode and prefill exception ownership,
+pause-time admission/`prepare_images()` ordering, and the `WholeUnits`, `NextPromptCall`,
+`CarriesImages`, `StateAt` and `ThreeArg` prompt call shapes.
+
+`tests/test_interleave_live.py` starts its own loopback servers and checks
+`--interleave-prompts` on a model whose executor pauses between prompt layers (Mistral 5,
+DeepSeek-V4.1, Flint, Gemma 4, Inkling 2 or Hy4-Flash), with host experts by default. One long prompt with three short
+chats arriving during its read runs with the option on, without it and alone; a busy arm sends the
+long prompt while another request is already decoding, with the option off and on. With the option
+on each short chat reaches its first token while the long prompt is still reading and the long reply
+equals the one alone; with it off the short chats wait out the long read. With `--busy-only`, the
+busy arm compares the longest gap between the decoding request's streamed tokens and its total with
+and without interleaving; the default run's busy arm checks reply identity and that the chat
+finishes well before the long prompt. Each arm runs on a fresh server of the same build and compares
+replies and timings. For Gemma 4 (whose 2,048-token steps already serve short chats between steps
+without interleaving), Flint, Inkling 2 and Hy4-Flash (whose concurrent prompt passes change
+replies, so short-arm replies are not a parity check), pass `--busy-only`: it runs the alone long
+prompt and the busy arm (option off and on) and checks reply identity and streaming gaps. DeepSeek-V4.1
+reads a prompt in spans of up to 16,384 tokens, and the scheduler runs more decode rounds before such
+a step than a chat of 300 tokens lasts with DSpark: pass `--busy-only --chat-tokens 900`.
+
+```bash
+python3 tests/test_interleave_live.py \
+  --server build/apps/ninfer-serve --artifact /absolute/path/model.ninfer \
+  --output-dir work/interleave-live --rounds 3
+
+# Gemma 4, Flint, Inkling 2 or Hy4-Flash: the pause path runs only beside an active decoder.
+python3 tests/test_interleave_live.py \
+  --server build/apps/ninfer-serve --artifact /absolute/path/model.ninfer \
+  --output-dir work/interleave-busy --rounds 1 --max-context 32768 --doc-chars 60000 \
+  --busy-only -- --spec none
+```
+
 ## Container build cache
 
 Check the Dockerfile's incremental-build and configuration-invalidation behavior without compiling

@@ -885,6 +885,12 @@ struct EngineOptions {
     // decoding streams a token per chunk; 0 is prefill_chunk / 64. Qwen3.8-Flash-Next counts a
     // speculative round as the tokens its requests fed on average.
     std::uint32_t decode_rounds_per_prefill = 0;
+    // With several sequences, a prompt step may pause between its layers so that the other
+    // requests run there, and the decode rounds it would wait for run between the layers, instead
+    // of those requests waiting out the whole step. Only a family whose executor pauses there
+    // (docs/scheduling.md) does; startup refuses it for the others. Needs an elastic expert cache
+    // on a device with virtual memory management. Off by default.
+    bool interleave_prompts = false;
     // Qwen4Exp limits a prefill span to this many chunks when a concurrent
     // prompt can finish within the limit. Range 1..8, or 0 to disable the cap.
     std::uint32_t peer_prefill_span_chunks = 0;

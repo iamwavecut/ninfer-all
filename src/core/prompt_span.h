@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -167,6 +168,23 @@ struct SpanGuard {
     GrowableRegion& borrowed;
     cudaStream_t stream;
     ~SpanGuard();
+};
+
+// The pace of a prompt call that pauses between its layers: an event a layer keeps the host at most
+// one layer ahead of the device, so that a request that arrives meanwhile waits for a layer or two.
+class LayerPace {
+public:
+    LayerPace() = default;
+    ~LayerPace();
+    LayerPace(const LayerPace&)            = delete;
+    LayerPace& operator=(const LayerPace&) = delete;
+
+    // After a layer's launches on `stream`: waits for the layer before it.
+    void passed(cudaStream_t stream);
+
+private:
+    std::array<cudaEvent_t, 2> events_{};
+    std::size_t last_ = 0;
 };
 
 // Inside a vmm::GranuleExchange, `bytes` more of the current device's memory in granules beside

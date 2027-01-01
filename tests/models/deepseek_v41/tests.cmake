@@ -32,6 +32,11 @@ ninfer_add_test(ninfer_deepseek_v41_shared_prompt_real_test STANDALONE
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_deepseek_v41_shared_prompt_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_deepseek_v41_paused_prompt_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_paused_prompt_real.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_deepseek_v41_paused_prompt_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_deepseek_v41_loop_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_real.cpp"
   LIBRARIES ninfer_model_runtime ninfer::engine)
