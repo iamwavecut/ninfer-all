@@ -431,6 +431,104 @@ void test_long_answers(StructuredCompiler& compiler) {
     }
 }
 
+// The drafts a grammar dictates: a schema's names and punctuation in the answer's own whitespace.
+void test_dictated(const std::vector<std::string>& vocab) {
+    const auto bytes = [](std::string_view text) {
+        std::vector<TokenId> out;
+        for (const unsigned char c : text) { out.push_back(c); }
+        return out;
+    };
+    const auto text = [](const std::vector<TokenId>& tokens) {
+        std::string out;
+        for (const TokenId token : tokens) { out += static_cast<char>(token); }
+        return out;
+    };
+    StructuredCompiler compiler(vocab, {256}, StructuredCompiler::kCacheBytes, bytes);
+    const std::string schema =
+        R"({"type":"object","properties":{"customer":{"type":"string"},"items":{"type":"array",)"
+        R"("items":{"type":"object","properties":{"name":{"type":"string"},"quantity":)"
+        R"({"type":"integer"}},"required":["name","quantity"],"additionalProperties":false}},)"
+        R"("paid":{"type":"boolean"}},"required":["customer","items","paid"],)"
+        R"("additionalProperties":false})";
+    const auto next = [&](std::string_view answer, std::string_view drafts = {},
+                          std::size_t room = 64) {
+        auto state = compiler.compile({StructuredOutputKind::JsonSchema, schema});
+        state->accept(bytes(answer));
+        const std::vector<TokenId> out = state->dictate(bytes(drafts), room);
+        // Every draft is one the grammar admits, unless they came with the call.
+        if (text(out) != drafts) { state->fork()->accept(out); }
+        return text(out);
+    };
+    const auto expect = [&](const std::string& got, const std::string& want) {
+        require(got == want, ("dictated <" + got + "> instead of <" + want + ">").c_str());
+    };
+    // Names and punctuation, up to where the model has a choice.
+    expect(next("{"), R"("customer": ")");
+    expect(next(R"({"cust)"), R"(omer": ")");
+    expect(next(R"({"customer": "Ann")"), R"(, "items": [)");
+    expect(next(R"({"customer":"Ann","items":[{"name":"a","quantity":1},{)"), R"("name":")");
+    expect(next(R"({"customer": "Ann", "items": [{"name": "a", "quantity": 1}, {"name": "b")"),
+           R"(, "quantity":)");
+    // A name a line.
+    expect(next("{\n  \"customer\": \"Ann\","), "\n  \"items\": [");
+    expect(next("{\n  \"customer\": \"Ann\",\n  \"items\": [\n    {"),
+           "\n      \"name\": \"");
+    // So too in an answer longer than the text a state keeps.
+    std::string items = "{\n  \"customer\": \"Ann\",\n  \"items\": [";
+    for (int i = 0; i < 400; ++i) {
+        items += "\n    {\n      \"name\": \"" + std::string(40, 'a') +
+                 "\",\n      \"quantity\": 1\n    },";
+    }
+    expect(next(items + "\n    {"), "\n      \"name\": \"");
+    expect(next(items + "\n    {\n      \"name\": \"b\""), ",\n      \"quantity\":");
+    // Nothing is dictated inside a string, a number that may go on, or between two choices.
+    expect(next(R"({"customer": "Ann )"), "");
+    expect(next(R"({"customer": "Ann", "items": [{"name": "a", "quantity": 1)"), "");
+    expect(next(R"({"customer": "Ann", "items": [)"), "");
+    // Drafts that the grammar admits stay as they are, and the dictated text takes a wrong name's
+    // place.
+    expect(next(R"({"customer": ")", R"(Ann", )"), R"(Ann", )");
+    expect(next(R"({"customer": ")", R"(Ann", "total": 3)"), R"(Ann", "items": [)");
+    expect(next("{", R"("name": ")"), R"("customer": ")");
+    expect(next(R"({"customer": ")", "Ann Lee"), "Ann Lee");
+    // No more than there is room for.
+    expect(next("{", {}, 5), R"("cust)");
+    expect(next(R"({"customer": ")", R"(Ann", "total")", 7), R"(Ann", ")");
+    // A compiler without a tokenizer, and a request with no grammar, leave the drafts alone.
+    StructuredCompiler plain(vocab, {256});
+    auto state = plain.compile({StructuredOutputKind::JsonSchema, schema});
+    state->accept(bytes("{"));
+    require(state->dictate({}, 8).empty(), "a compiler without a tokenizer dictates");
+    // Values whose characters begin with the same bytes, and an answer that stands inside a
+    // character: no part of a character reaches the tokenizer.
+    const auto strict = [&](std::string_view part) {
+        for (std::size_t at = 0; at < part.size();) {
+            const auto lead = static_cast<unsigned char>(part[at]);
+            const std::size_t length = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+            require(lead < 0x80 || lead >= 0xC0, "dictated text begins inside a character");
+            require(at + length <= part.size(), "dictated text ends inside a character");
+            at += length;
+        }
+        return bytes(part);
+    };
+    StructuredCompiler whole(vocab, {256}, StructuredCompiler::kCacheBytes, strict);
+    const auto value = [&](const std::string& values, std::string_view answer) {
+        auto at = whole.compile({StructuredOutputKind::JsonSchema, R"({"enum":[)" + values + "]}"});
+        at->accept(bytes(answer));
+        return text(at->dictate({}, 64));
+    };
+    expect(value(R"("\u662f","\u672a")", ""), "\"");
+    expect(value("\"\xD0\xBD\xD0\xB5\",\"\xD0\xBD\xD0\xB0\"", ""), "\"\xD0\xBD");
+    expect(value("\"\xD0\xBD\xD0\xB5\",\"\xD0\xBD\xD0\xB0\"", "\"\xD0\xBD"), "");
+    expect(value("\"\xE6\x98\xAF\"", "\"\xE6"), "");
+    expect(value("\"\xE6\x98\xAF\"", "\""), "\xE6\x98\xAF\"");
+    // The text before the reasoning's close says nothing about the answer's whitespace.
+    auto enveloped =
+        compiler.compile({StructuredOutputKind::JsonSchema, schema}, {.reasoning_close = "</think>"});
+    enveloped->accept(bytes("so {\n  \"items\": 1}</think>{\"customer\": \"Ann\""));
+    expect(text(enveloped->dictate({}, 64)), R"(, "items": [)");
+}
+
 int main() {
     try {
         test_evicted_values();
@@ -443,6 +541,7 @@ int main() {
         test_repeated_groups(compiler);
         test_deep_schemas(compiler);
         test_long_answers(compiler);
+        test_dictated(vocab);
         const auto schema =
             R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["a","b"],"additionalProperties":false})";
         auto state          = compiler.compile({StructuredOutputKind::JsonSchema, schema});
