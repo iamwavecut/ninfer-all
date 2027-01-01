@@ -192,7 +192,8 @@ for key, option in options.items():
             if token in technical:
                 choices[token] = [technical[token]] * 8
             else:
-                choices[token] = translations(token, values["choices"][token])
+                row = values["choices"].get(f"{key}:{token}") or values["choices"][token]
+                choices[token] = translations(token, row)
 
     label = descriptions.get(key)
     if label:
