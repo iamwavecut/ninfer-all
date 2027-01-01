@@ -4,6 +4,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/weight_view.h"
+#include "models/dflash2/codebooks.h"
 #include "models/qwen3_5/load/bindings.h"
 
 #include <stdexcept>
@@ -58,11 +59,11 @@ DmtpModel::DmtpModel(const std::filesystem::path& path, DeviceContext& device,
     matrix(condition_down, "mtp_prefix_conditioner/down_proj", 256, 2048);
     matrix(condition_up, "mtp_prefix_conditioner/proj", 2048, 256);
     matrix(selector, "candidate_selector/hidden_projection", 256, 2048);
-    // The selector reads a few codebook rows a round: they stay in mapped host memory.
+    const auto placement = dflash2::codebook_residency();
     const auto codebook = [&](Tensor& dst, const std::string& name) {
         tensors.emplace_back(&dst, bindings.direct("dmtp/candidate_selector/" + name,
                                                    {248320, 256}, QType::BF16,
-                                                   artifact::Residency::Mapped));
+                                                   placement));
     };
     codebook(predecessor, "predecessor_codebook");
     codebook(successor, "successor_codebook");
