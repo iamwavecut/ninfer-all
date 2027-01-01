@@ -678,13 +678,13 @@ width of 512, the three-stage kernel took 369 µs on a 170 W RTX 3060 and 215 µ
 RTX 3090. The six-stage kernel with the same scale layout took 485 and 185 µs respectively.
 These are warm kernel times, with each card running at its default power limit.
 
-The V100-SXM2-32GB takes Small-T up to T=32 for Q8 experts
-(frontier 33): eight Qwen3.6-35B-A3B requests with three MTP drafts and 512-token prompts produced
-2.2% more tokens per second with identical outputs. The RTX 3090 has the same frontier and the
-RTX 3060 has 37. Where the experts of neighbouring tokens overlap as in recorded routes, their Small-T
-calls of 20 tokens take 449 and 1,098 µs instead of the prefill route's 605 and 1,555 µs, and the two
-routes meet at 34 and 38 tokens. With independent experts Small-T takes 21 to 48% less time from T=16
-to T=46. These are kernel times at 350 and 170 W.
+Cards before Ampere, which have no BF16 tensor cores, take Small-T for Q8 experts up to T=46. On a
+250 W Tesla V100 PCIe its calls of 14 to 46 tokens take 22% to 75% less time than the prefill route's
+with every codec. An RTX 3090 keeps Small-T up to T=32 and an RTX 3060 up to T=36
+(`sparse_moe/prefill/q8-q8`, 33 and 37). Where the experts of neighbouring tokens overlap as in recorded
+routes, their Small-T calls of 20 tokens take 449 and 1,098 µs instead of the prefill route's 605 and
+1,555 µs, and the two routes meet at 34 and 38 tokens. With independent experts Small-T takes 21% to
+48% less time from T=16 to T=46. These are kernel times at 350 and 170 W.
 
 The RTX 5090 takes the narrow Q4+Q5 tile at T=1024 (the default prompt chunk): whole generation ran
 0.5% faster with identical outputs.
