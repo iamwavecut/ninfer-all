@@ -2,6 +2,7 @@
 
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "core/vmm.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
 #include "runtime/contract/draft_round.h"
@@ -104,6 +105,15 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
+    if (options.interleave_prompts && vmm::granularity(device.rank(0).device) == 0) {
+        throw std::invalid_argument("Mistral 5: --interleave-prompts needs the device's virtual "
+                                    "memory management, by which the expert cache lends memory");
+    }
+    // Sealed pages form as a prompt step runs.
+    check_interleaved_prompts(options, device, "Mistral 5",
+                              form == models::mistral5::KvForm::Index
+                                  ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
+                                  : "");
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument(
@@ -319,6 +329,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
             std::max(run.trail_rows, std::min(run.shared_rows - 2, run.sequences * widest));
     }
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
+    run.interleave_prompts = options.interleave_prompts;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs  = resolve_cuda_graphs(options);
     // The start that measures what the first device needs (Engine::Impl::first_device_need) counts

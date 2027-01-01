@@ -184,6 +184,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                     "host or disk experts (--expert-residency host|disk)");
     }
     check_expert_route_bias(options);
+    check_interleaved_prompts(options, device, "DeepSeek-V4.1", dspine ? "the DSpine drafter" : "");
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
         throw std::invalid_argument("DeepSeek-V4.1 runs on one device, or divides its routed "
                                     "experts over several with --tensor-parallel");
@@ -395,6 +396,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.iq1m_matrix        = options.iq1m_expert_matrix;
     executor.first_token_expert_guard = options.first_token_expert_guard;
     executor.image_cells              = vision_budget;
+    executor.interleave_prompts       = options.interleave_prompts;
     runtime::RopeScalingPlan rope;
     rope.summary.native_context = model->config().max_position_embeddings;
     if (options.max_context > model->config().max_position_embeddings) {

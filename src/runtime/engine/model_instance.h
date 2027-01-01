@@ -30,6 +30,13 @@ DeviceRates install_device_route_profile_for(const EngineOptions& options, const
 // tensor parallelism, whose devices would each route by their own cache.
 void check_expert_route_bias(const EngineOptions& options);
 
+// --interleave-prompts lets other requests run between the layers of a prompt step: on one device,
+// beside an expert cache that lends the step its memory, and with a request to let in. Refuses any
+// other run of `model`, and one with what the family cannot pause beside (`unsupported`, a drafter
+// or a KV format; empty: none).
+void check_interleaved_prompts(const EngineOptions& options, const DeviceContext& device,
+                               std::string_view model, std::string_view unsupported = {});
+
 struct ModelInstance {
     using ModelContract = models::qwen3_5::RuntimeTypes;
 
