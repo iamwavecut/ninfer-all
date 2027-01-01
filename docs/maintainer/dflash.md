@@ -195,9 +195,9 @@ selection does not apply target penalties, temperature or top-k/top-p/min-p.
 
 Let predecessor/successor codebooks have shape `[vocab_size,R]` and the hidden projection have
 shape `[R,H]`. The current selector receives its projected hidden g_i as BF16, candidate scores as
-FP32 and codebooks as BF16. The codebooks stay in mapped host memory (`Residency::Mapped`): the
-selector reads only the rows of a round's candidates, over the bus. For predecessor candidate p
-and current candidate c:
+FP32 and codebooks as BF16. The selector reads only the rows of a round's candidates.
+By default it reads them over the bus from mapped host memory (`Residency::Mapped`).
+For predecessor candidate p and current candidate c the edge score is
 
 ```text
 g_i = W_hidden h_i
@@ -226,6 +226,20 @@ It ignores other target sampling controls. The RNG key uses request seed, `F+i` 
 DFlash2-proposal purpose; compact-batch row does not define random identity. Exact inputs,
 tie-breaking and storage are in
 [`candidate_selector.h`](../../include/ninfer/ops/candidate_selector.h).
+
+### Measuring codebook placement
+
+To isolate the cost of reading the predecessor and successor rows over the bus, launch a
+fresh process with `NINFER_DFLASH_DEVICE_TABLES=1`. Run the same command with the variable
+unset for the mapped baseline. Only the literal value `1` changes placement. The override
+covers DFlash2 in the Qwen3.5 core, Flash-Next, Inkling 2 and Muse Glimmer as well as Qwen4's
+DMTP selector. It leaves the stored format, projection, sampling and verifier intact.
+
+Keep the KV budget and the number of draft tokens fixed. Check the memory plan before timing.
+Device placement needs the full stored size of both tables on the GPU holding them, which can
+reduce the space available for KV or prevent loading. For BF16 the cost in bytes is
+`2 × vocab_size × selector_rank × 2`. Compare generated IDs and accepted drafts across runs.
+Use the same prompt, seed and tree budget, and alternate the two placements to limit clock drift.
 
 ## Target verification and committed prefix
 
