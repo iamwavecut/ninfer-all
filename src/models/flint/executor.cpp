@@ -365,47 +365,9 @@ struct Executor::Impl {
         const int device_id = device.rank(0).device;
         growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
                   !options.kv_page_budget_bytes && vmm::granularity(device_id) != 0;
-        if (options.interleave_prompts) {
-            if (device.size() != 1) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts pauses prompt steps on one device");
-            }
-            if (model.expert_banks().empty()) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts requires a routed-expert (MoE) artifact");
-            }
-            if (model.expert_residency() == ExpertResidency::Device) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts requires --expert-residency host or disk");
-            }
-            if (options.expert_cache_bytes) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts needs an elastic expert cache, not "
-                    "--expert-cache-mib");
-            }
-            if (options.kv_page_budget_bytes != 0) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts cannot use --kv-page-budget");
-            }
-            if (options.dspine) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts supports context lookup or --spec none, not "
-                    "the DSpine drafter");
-            }
-            if (options.share_context) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts cannot share context across sequences; lower "
-                    "--max-concurrency or --max-context");
-            }
-            if (options.sequences < 2) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts requires --max-concurrency at least 2");
-            }
-            if (!growing) {
-                throw std::invalid_argument(
-                    "Flint: --interleave-prompts needs host or disk experts beside an elastic "
-                    "expert cache");
-            }
+        if (options.interleave_prompts && (!growing || device.size() != 1)) {
+            throw std::invalid_argument("Flint: --interleave-prompts needs one device and host or "
+                                        "disk experts beside an elastic cache");
         }
         hidden      = int(config.hidden_size);
         query_heads = int(config.num_attention_heads);
@@ -415,11 +377,6 @@ struct Executor::Impl {
         window      = int(config.sliding_window);
         eps         = config.rms_norm_eps;
         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
-        if (options.interleave_prompts &&
-            options.prefill_chunk < Executor::kLendTokens) {
-            throw std::invalid_argument(
-                "Flint: --interleave-prompts needs a prompt chunk of at least 512 tokens");
-        }
         if (!model.expert_banks().empty() && !options.dspine &&
             options.prefill_chunk > std::uint32_t(gguf::kMaxVectorColumns)) {
             span_capacity = std::uint32_t(std::min<std::uint64_t>(

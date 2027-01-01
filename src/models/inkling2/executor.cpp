@@ -488,56 +488,9 @@ struct Executor::Impl {
         }
         growing     = !paged && !model.expert_banks().empty() && !options.expert_cache_bytes &&
                       vmm::granularity(device_id) != 0;
-        if (options.interleave_prompts) {
-            if (device.size() != 1) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts pauses prompt steps on one device");
-            }
-            if (model.expert_banks().empty()) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts requires a routed-expert (MoE) artifact");
-            }
-            if (model.expert_residency() == ExpertResidency::Device) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts requires --expert-residency host or disk");
-            }
-            if (options.expert_cache_bytes) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts needs an elastic expert cache, not "
-                    "--expert-cache-mib");
-            }
-            if (paged) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts cannot use --kv-page-budget");
-            }
-            if (kvfmt.sealed()) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts refuses sealed KV (--kv-dtype sk4v4, sk4v2 "
-                    "or sk2v2)");
-            }
-            if (options.dspine || options.dspark || options.dflash2 || options.eagle3) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts supports --spec none or context lookup, not a "
-                    "drafter");
-            }
-            if (options.loop_cd_omega != 0.0F) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts does not support LoopCD (--loop-cd-omega)");
-            }
-            if (options.share_context) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts cannot share context across sequences; lower "
-                    "--max-concurrency or --max-context");
-            }
-            if (options.sequences < 2) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts requires --max-concurrency at least 2");
-            }
-            if (!growing) {
-                throw std::invalid_argument(
-                    "Inkling 2: --interleave-prompts needs host or disk experts beside an elastic "
-                    "expert cache");
-            }
+        if (options.interleave_prompts && (!growing || device.size() != 1)) {
+            throw std::invalid_argument("Inkling 2: --interleave-prompts needs one device and host or "
+                                        "disk experts beside an elastic cache");
         }
         hidden      = int(config.hidden_size);
         query_heads = int(config.num_attention_heads);
@@ -554,11 +507,6 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 executor: drafts beyond the histories");
         }
         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
-        if (options.interleave_prompts &&
-            options.prefill_chunk < Executor::kLendTokens) {
-            throw std::invalid_argument(
-                "Inkling 2: --interleave-prompts needs a prompt chunk of at least 512 tokens");
-        }
         // A verification writes a round's drafts past the window before keeping only some, and
         // rewind() goes back as far as the histories allow (kR less the taps and the drafts): the
         // ring holds the window and kR slots beyond it, no more, since 40 visits keep one each.

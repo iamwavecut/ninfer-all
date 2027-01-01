@@ -439,11 +439,10 @@ struct Core : Products {
     const Tokens* restore_tokens = nullptr;
     // Between the layers of a prompt call (Executor::Between): `lends` while a call that is to be
     // interrupted runs, which then borrows its memory whatever its width; `pause` what run()
-    // leaves to call after a layer. An event a layer bounds how far the host runs ahead of the
-    // device, so that a request that arrives meanwhile waits for a layer or two.
+    // leaves to call after a layer, at the pace of the device.
     const Executor::Between* lends = nullptr;
     const std::function<void(double)>* pause = nullptr;
-    std::array<cudaEvent_t, 2> layer_done{};
+    LayerPace pace;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
     DeviceBuffer verification_trail;
@@ -1082,9 +1081,6 @@ struct Core : Products {
 
     ~Core() {
         RankBinding bind(device, rank);
-        for (cudaEvent_t event : layer_done) {
-            if (event) { (void)cudaEventDestroy(event); }
-        }
         if (growing) { (void)ninfer::wait_for_stream(stream); }
         if (next) {
             RankBinding child(device, next->rank);
@@ -3039,14 +3035,7 @@ struct Core : Products {
                           limit - n + row + m);
                 }
                 if (pauses && ++passed < layers_run) {
-                    auto& done = layer_done[passed % 2];
-                    if (!done) {
-                        CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-                    }
-                    CUDA_CHECK(cudaEventRecord(done, stream));
-                    if (passed > 1) {
-                        CUDA_CHECK(ninfer::wait_for_event(layer_done[(passed + 1) % 2]));
-                    }
+                    pace.passed(stream);
                     (*pause)(passed == layers_run - 1
                                  ? share_scale - share * double(passed - 1)
                                  : share);

@@ -851,6 +851,31 @@ void check_expert_route_bias(const EngineOptions& options) {
     }
 }
 
+void check_interleaved_prompts(const EngineOptions& options, const DeviceContext& device,
+                               std::string_view model, std::string_view unsupported) {
+    if (!options.interleave_prompts) { return; }
+    const auto refuse = [&](const std::string& why) {
+        throw std::invalid_argument(std::string(model) + ": --interleave-prompts " + why);
+    };
+    if (options.tensor_parallel || device.size() != 1) {
+        refuse("pauses prompt steps on one device, not with pipeline stages or --tensor-parallel");
+    }
+    if (options.expert_residency == ExpertResidency::Device) {
+        refuse("needs routed experts off the GPU (--expert-residency host|disk)");
+    }
+    if (options.expert_cache_bytes || options.kv_page_budget_mib != 0) {
+        refuse("runs beside the automatic expert cache, which lends a paused step its memory: no "
+               "--expert-cache-mib or --kv-page-budget");
+    }
+    if (options.max_concurrency < 2) {
+        refuse("needs a second request to let in (--max-concurrency 2 or more)");
+    }
+    if (options.prefill_chunk != 0 && options.prefill_chunk < 512) {
+        refuse("pauses prompt steps of 512 tokens or more (--prefill-chunk)");
+    }
+    if (!unsupported.empty()) { refuse("does not run beside " + std::string(unsupported)); }
+}
+
 bool ModelInstance::suspendable() const noexcept {
     return model->weights_suspendable() && program->device_state_suspendable();
 }

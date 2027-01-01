@@ -364,8 +364,8 @@ pause-time admission/`prepare_images()` ordering, and the `WholeUnits`, `NextPro
 `CarriesImages`, `StateAt` and `ThreeArg` prompt call shapes.
 
 `tests/test_interleave_live.py` starts its own loopback servers and checks
-`--interleave-prompts` on a model whose executor pauses between prompt layers (Mistral 5, Flint,
-Gemma 4, Inkling 2 or Hy4-Flash), with host experts by default. One long prompt with three short
+`--interleave-prompts` on a model whose executor pauses between prompt layers (Mistral 5,
+DeepSeek-V4.1, Flint, Gemma 4, Inkling 2 or Hy4-Flash), with host experts by default. One long prompt with three short
 chats arriving during its read runs with the option on, without it and alone; a busy arm sends the
 long prompt while another request is already decoding, with the option off and on. With the option
 on each short chat reaches its first token while the long prompt is still reading and the long reply

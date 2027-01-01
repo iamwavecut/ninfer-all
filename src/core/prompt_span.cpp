@@ -87,6 +87,22 @@ void return_span(ExpertDelivery& delivery, GrowableRegion& borrowed, cudaStream_
     delivery.grow_cache();
 }
 
+LayerPace::~LayerPace() {
+    for (cudaEvent_t event : events_) {
+        if (event != nullptr) { (void)cudaEventDestroy(event); }
+    }
+}
+
+void LayerPace::passed(cudaStream_t stream) {
+    const cudaEvent_t before = events_[last_];
+    last_ ^= 1;
+    if (events_[last_] == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&events_[last_], cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(events_[last_], stream));
+    if (before != nullptr) { CUDA_CHECK(wait_for_event(before)); }
+}
+
 SpanGuard::~SpanGuard() {
     try {
         if (delivery != nullptr) { return_span(*delivery, borrowed, stream); }

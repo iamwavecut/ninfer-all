@@ -116,38 +116,10 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     "--draft-min-p only with --spec dspine");
     }
     const models::flint::KvFormat flint_kv = models::flint::kv_format(options.kv_cache);
-    if (options.interleave_prompts) {
-        if (options.tensor_parallel || device.size() != 1) {
-            throw std::invalid_argument(
-                "Flint: --interleave-prompts pauses prompt steps on one device");
-        }
-        if (options.kv_page_budget_mib != 0) {
-            throw std::invalid_argument(
-                "Flint: --interleave-prompts cannot use --kv-page-budget");
-        }
-        if (options.expert_residency == ExpertResidency::Device) {
-            throw std::invalid_argument(
-                "Flint: --interleave-prompts requires --expert-residency host or disk");
-        }
-        if (options.expert_cache_bytes) {
-            throw std::invalid_argument(
-                "Flint: --interleave-prompts needs an elastic expert cache, not "
-                "--expert-cache-mib");
-        }
-        if (options.max_concurrency == 1) {
-            throw std::invalid_argument(
-                "Flint: --interleave-prompts requires --max-concurrency at least 2");
-        }
-        if (flint_kv.sealed()) {
-            throw std::invalid_argument(
-                "Flint: --interleave-prompts refuses sealed KV (--kv-dtype sk4v4, sk4v2 or sk2v2)");
-        }
-        if (dspine) {
-            throw std::invalid_argument(
-                "Flint: --interleave-prompts supports context lookup or --spec none, not the "
-                "DSpine drafter");
-        }
-    }
+    check_interleaved_prompts(options, device, "Flint",
+                              flint_kv.sealed() ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
+                              : dspine          ? "the DSpine drafter"
+                                                : "");
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {

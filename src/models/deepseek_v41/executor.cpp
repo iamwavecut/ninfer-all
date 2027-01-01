@@ -370,6 +370,15 @@ struct LoopSegment {
     ops::LoopLaneOmega lanes;
 };
 
+// What a prompt call pauses for (Executor::Between), and its part of the caller's call, whose halves
+// run apart where the cache cannot lend the whole call's rows.
+struct Pauses {
+    const Executor::Between* between = nullptr;
+    double part                      = 1.0;
+    [[nodiscard]] Pauses of(double share) const { return {between, part * share}; }
+    explicit operator bool() const { return between != nullptr; }
+};
+
 } // namespace
 
 struct Executor::Impl {
@@ -503,6 +512,14 @@ struct Executor::Impl {
     std::array<EngramSet, 2> engram_sets;
     int engram_set = 0;
     DeviceBuffer d_engram;
+    // A pausing prompt call's own d_tokens, d_positions, d_engram and drafter taps
+    // (ExecutorOptions::interleave_prompts), which trade places with those while the call runs
+    // (swap_paused_rows()): the work between its blocks writes the others, and CUDA graphs read
+    // them where they were at the capture.
+    struct {
+        DeviceBuffer tokens, positions, engram, taps;
+    } paused;
+    LayerPace pace;
     std::size_t engram_row_bytes = 0; // of the table's rows
     std::vector<std::uint64_t> engram_scratch;
     // The read-ahead: a batch in the reader (pending) or read (ready) for the prompt call of
@@ -864,7 +881,10 @@ struct Executor::Impl {
             layers.push_back(std::move(p));
         }
         plan_prefill_tail();
-        if (model.dspark()) { plan_drafter(ring_bytes, branch_bytes); }
+        if (model.dspark()) {
+            plan_drafter(ring_bytes, branch_bytes);
+            if (options.interleave_prompts) { paused.taps = DeviceBuffer(drafter->taps.bytes); }
+        }
         staging = DeviceBuffer(std::size_t(prefill_ring) * kernels::kWindowRowBytes);
         staging.fill(0);
         kv_bytes += staging.bytes;
@@ -906,6 +926,10 @@ struct Executor::Impl {
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
         d_sequences = DeviceBuffer(rows * 4);
+        if (options.interleave_prompts) {
+            paused.tokens    = DeviceBuffer(rows * 4);
+            paused.positions = DeviceBuffer(rows * 4);
+        }
         directions.init(options.directions.get(), options.sequences);
         // A split selection's counters (index_block), zero between its kernels.
         d_select_done = DeviceBuffer(std::size_t(std::max(sms, 1)) * 4);
@@ -924,11 +948,17 @@ struct Executor::Impl {
                 engram_sets[i].copied = std::make_unique<CudaCompletionEvent>(device);
             }
             d_engram = DeviceBuffer(engram_rows * engram_row_bytes);
+            if (options.interleave_prompts) {
+                paused.engram = DeviceBuffer(engram_rows * engram_row_bytes);
+            }
             engram_scratch.resize(engram_rows);
         }
         if (max_patches() > 0) { plan_vision(rows); }
         if (options.first_token_expert_guard) { plan_route_guard(); }
-        span_borrow_bytes = growing && span_tokens != 0 ? span_buffers(span_tokens) : 0;
+        // A pausing call borrows its rows' memory whatever its width.
+        const std::uint32_t lent =
+            options.interleave_prompts ? std::max(span_tokens, options.prefill_chunk) : span_tokens;
+        span_borrow_bytes = growing && lent != 0 ? span_buffers(lent) : 0;
         workspace_bytes   = plan_workspace(growing ? 0 : span_tokens);
         if (tower) { workspace_bytes = std::max(workspace_bytes, tower->workspace_bytes()); }
         {
@@ -2489,9 +2519,11 @@ struct Executor::Impl {
         return std::max<std::size_t>(std::max(options.prefill_chunk, span_tokens), options.sequences);
     }
 
-    // The shortest span: two chunks. Contexts that share their room leave it that much.
+    // The shortest call that borrows its rows' memory: a span of two chunks, or without spans a
+    // pausing chunk. Contexts that share their room leave it that much.
     [[nodiscard]] std::uint32_t least_span() const {
-        return std::min(span_tokens, 2 * options.prefill_chunk);
+        return span_tokens == 0 ? options.prefill_chunk
+                                : std::min(span_tokens, 2 * options.prefill_chunk);
     }
 
     // The tokens of a prompt span (0: spans off): with host or disk experts, the most chunks
@@ -2516,8 +2548,9 @@ struct Executor::Impl {
         // The staging of a span's tokens stays allocated: it must fit beside whole contexts too.
         const std::uint64_t whole = chunk + launch_reserve() + growable() + bank +
                                     delivery_metadata() + options.expert_cache_bytes.value_or(0);
-        const std::uint64_t row  = 12 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) *
-                                                                    engram_row_bytes : 0);
+        const std::uint64_t input =
+            8 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) * engram_row_bytes : 0);
+        const std::uint64_t row = 4 + input * (options.interleave_prompts ? 2 : 1);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const auto tokens = std::uint32_t(std::min<std::uint64_t>(
                 options.max_context, std::uint64_t(chunks) * options.prefill_chunk));
@@ -2750,6 +2783,19 @@ struct Executor::Impl {
         }
     }
 
+    // The bytes back() would map for `sequence`'s positions below `end`.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const {
+        if (!growing || pages) { return 0; }
+        if (sequence >= options.sequences) {
+            throw std::out_of_range("deepseek_v41 back_bytes: invalid sequence");
+        }
+        if (end > options.max_context) { return SIZE_MAX; }
+        const auto upto = std::uint32_t(std::min<std::size_t>(round_up(end, 256), options.max_context));
+        std::size_t need = 0;
+        for (const KvArea* area : sequence_areas) { need += missing(*area, sequence, upto); }
+        return need;
+    }
+
     // Before a call that writes or reads `sequence`'s positions below `end`: its compressed rows
     // are backed up to the 256-position tile that holds `end`, the expert cache giving memory back
     // when the device keeps less than launch_reserve() beside them. Outside capture.
@@ -2764,8 +2810,7 @@ struct Executor::Impl {
         }
         if (!growing) { return; }
         const auto upto = std::uint32_t(std::min<std::size_t>(round_up(end, 256), options.max_context));
-        std::size_t need = 0;
-        for (const KvArea* area : sequence_areas) { need += missing(*area, sequence, upto); }
+        const std::size_t need = back_bytes(sequence, upto);
         const auto apply = [&] {
             bool ok = true;
             for (KvArea* area : sequence_areas) { ok = ok && extend(*area, sequence, upto); }
@@ -4946,6 +4991,27 @@ struct Executor::Impl {
         }
     };
 
+    void swap_paused_rows() noexcept {
+        std::swap(d_tokens, paused.tokens);
+        std::swap(d_positions, paused.positions);
+        std::swap(d_engram, paused.engram);
+        if (drafter) { std::swap(drafter->taps, paused.taps); }
+    }
+
+    // Trades the rows of a pausing call (Impl::paused) while it lives; `on` false: nothing.
+    struct PausedRows {
+        Impl& impl;
+        bool on;
+        PausedRows(Impl& impl, bool on) : impl(impl), on(on) {
+            if (on) { impl.swap_paused_rows(); }
+        }
+        ~PausedRows() {
+            if (on) { impl.swap_paused_rows(); }
+        }
+        PausedRows(const PausedRows&)            = delete;
+        PausedRows& operator=(const PausedRows&) = delete;
+    };
+
     // Checks a step's images against its t rows and stages their flags.
     void stage_images(std::span<const ImageRows> images, int t) {
         if (images.empty()) { return; }
@@ -5002,10 +5068,14 @@ struct Executor::Impl {
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::uint32_t logit_column = 0,
                  std::span<const ImageRows> images = {}, std::uint32_t state_at = 0,
-                 NextPromptCall next = {}) {
+                 NextPromptCall next = {}, Pauses pauses = {}) {
         const int t = int(tokens.size());
-        if (std::uint32_t(t) > options.prefill_chunk && logit_column == 0) {
-            forward_span(sequence, tokens, logit_rows, images, state_at, next);
+        if (pauses && (!options.interleave_prompts || span_borrow_bytes == 0 || !images.empty() ||
+                       tokens.size() < Executor::kLendTokens)) {
+            pauses = {};
+        }
+        if ((std::uint32_t(t) > options.prefill_chunk || pauses) && logit_column == 0) {
+            forward_span(sequence, tokens, logit_rows, images, state_at, next, {}, pauses);
             return;
         }
         if (sequence >= options.sequences || t <= 0 || std::uint32_t(t) > options.prefill_chunk ||
@@ -5057,13 +5127,19 @@ struct Executor::Impl {
     // blocks in memory borrowed from an elastic expert cache (borrow_span), else in the workspace;
     // each chunk's arithmetic is forward()'s, and the logits are the span's last rows.
     // `score` reads the logits of the span's rows instead, and every row runs its decoder blocks.
+    //
+    // With `pauses` a call of any width runs so in borrowed memory, and after every block but the
+    // last the other sequences' work runs: everything the rest of the call reads is in that memory,
+    // in the sequence's own caches or in the call's own staged rows (PausedRows), and the workspace
+    // holds only a block's temporaries.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                       std::uint32_t state_at = 0, NextPromptCall next = {},
-                      const ScoreRows& score = {}) {
+                      const ScoreRows& score = {}, const Pauses& pauses = {}) {
         const int n = int(tokens.size());
         const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
-        if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
+        if (sequence >= options.sequences || n <= 0 ||
+            std::uint32_t(n) > (pauses ? std::max(span_tokens, options.prefill_chunk) : span_tokens) ||
             logit_rows > std::min<std::uint32_t>(n, kMaxLogitRows)) {
             throw std::invalid_argument("deepseek_v41 forward: invalid prompt span");
         }
@@ -5075,7 +5151,14 @@ struct Executor::Impl {
         GrowableRegion borrowed;
         Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
-            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
+            // Beside a paused call the other sequences' caches may still grow.
+            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)),
+                                   launch_reserve() + (pauses ? kKvHeadroom : 0));
+            if (!borrowed && pauses && std::uint32_t(n) <= options.prefill_chunk) {
+                // A chunk that the cache cannot lend its rows' memory runs in the workspace.
+                forward(sequence, tokens, logit_rows, 0, images, state_at, next);
+                return;
+            }
             if (!borrowed) {
                 // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
                 // whose buffers it may lend, down to chunk by chunk.
@@ -5093,11 +5176,12 @@ struct Executor::Impl {
                 const auto first_images = slice_images(images, 0, std::size_t(half));
                 const auto last_images  = slice_images(images, std::size_t(half), std::size_t(n));
                 const auto last_flags   = image_flags(last_images, std::size_t(n - half));
+                const double part       = double(half) / double(n);
                 forward(sequence, tokens.first(std::size_t(half)), 0, 0, first_images,
                         state_at != 0 ? state_at : first + std::uint32_t(n),
-                        {tokens.subspan(std::size_t(half)), last_flags});
+                        {tokens.subspan(std::size_t(half)), last_flags}, pauses.of(part));
                 forward(sequence, tokens.subspan(std::size_t(half)), logit_rows, 0, last_images,
-                        state_at, next);
+                        state_at, next, pauses.of(1.0 - part));
                 return;
             }
         }
@@ -5124,6 +5208,7 @@ struct Executor::Impl {
         };
         std::vector<std::int32_t> pos(n);
         for (int i = 0; i < n; ++i) { pos[i] = std::int32_t(first) + i; }
+        const PausedRows own_rows(*this, bool(pauses));
         StepImages kept{*this};
         stage(tokens, pos, {});
         stage_images(images, n);
@@ -5159,7 +5244,21 @@ struct Executor::Impl {
         // The span's rows a DSpine drafter keeps.
         const int spine_row = spine_start(first, n, state_at);
         prompt_pass         = true;
+        // Between two blocks of a pausing call, the other sequences' work.
+        const auto pause = [&](double share) {
+            pace.passed(stream);
+            image_mask = nullptr;
+            row_tokens = nullptr;
+            {
+                const PausedRows others_rows(*this, true);
+                (*pauses.between)(share * pauses.part);
+            }
+            prompt_pass = true;
+            workspace->reset();
+            mix_scratch = alloc<float>(kernels::hc_mix_scratch_floats(c, int(config.hc_mixes())));
+        };
         for (std::size_t v = 0; v < visits.size(); ++v) {
+            if (pauses && v > 0) { pause(1.0 / double(visits.size() - 1)); }
             const Visit& visit = visits[v];
             const auto l       = std::size_t(visit.layer);
             const LayerPlan& p = layers[l];
@@ -6286,8 +6385,18 @@ std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const ImageRows> images,
-                       std::uint32_t state_at, NextPromptCall next) {
-    impl_->forward(sequence, tokens, logit_rows, 0, images, state_at, next);
+                       std::uint32_t state_at, NextPromptCall next, const Between* between) {
+    impl_->forward(sequence, tokens, logit_rows, 0, images, state_at, next, {between});
+}
+
+std::uint32_t Executor::kept_tokens() const noexcept { return impl_->options.prefill_chunk; }
+
+std::size_t Executor::back_bytes(std::uint32_t sequence, std::uint32_t end) const {
+    return impl_->back_bytes(sequence, end);
+}
+
+bool Executor::can_map(std::size_t bytes) const {
+    return loan_fits(bytes, impl_->launch_reserve());
 }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }

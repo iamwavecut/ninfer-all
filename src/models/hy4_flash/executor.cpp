@@ -572,37 +572,10 @@ struct Executor::Impl {
         }
         max_t     = static_cast<int>(std::max<std::uint32_t>(options.prefill_chunk,
                                                              options.sequences));
-        if (options.interleave_prompts) {
-            if (device.size() != 1) {
-                throw std::invalid_argument(
-                    "Hy4-Flash: --interleave-prompts pauses prompt steps on one device");
-            }
-            if (model.expert_residency() == ExpertResidency::Device) {
-                throw std::invalid_argument(
-                    "Hy4-Flash: --interleave-prompts requires --expert-residency host or disk");
-            }
-            if (options.expert_cache_bytes) {
-                throw std::invalid_argument(
-                    "Hy4-Flash: --interleave-prompts needs an elastic expert cache, not "
-                    "--expert-cache-mib");
-            }
-            if (options.kv_page_budget_bytes != 0) {
-                throw std::invalid_argument(
-                    "Hy4-Flash: --interleave-prompts cannot use --kv-page-budget");
-            }
-            if (options.dfly2) {
-                throw std::invalid_argument(
-                    "Hy4-Flash: --interleave-prompts supports --spec none or context lookup, not "
-                    "the DFly2 drafter");
-            }
-            if (options.sequences < 2) {
-                throw std::invalid_argument(
-                    "Hy4-Flash: --interleave-prompts requires --max-concurrency at least 2");
-            }
-            if (options.prefill_chunk < Executor::kLendTokens) {
-                throw std::invalid_argument(
-                    "Hy4-Flash: --interleave-prompts needs a prompt chunk of at least 512 tokens");
-            }
+        if (options.interleave_prompts &&
+            (device.size() != 1 || model.expert_residency() == ExpertResidency::Device)) {
+            throw std::invalid_argument("Hy4-Flash: --interleave-prompts needs one device and host "
+                                        "or disk experts");
         }
         if (!options.interleave_prompts &&
             model.expert_residency() != ExpertResidency::Device && options.prefill_chunk > 64) {

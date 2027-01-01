@@ -1891,32 +1891,30 @@ struct SequenceCore<Instance>::Impl {
     // executor that leaves out what no later step reads before it.
     void forward(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
                  std::uint32_t state_at) {
-        auto& executor = *instance.executor;
         if constexpr (requires { typename Instance::Executor::Between; }) {
-            const auto n = static_cast<std::uint32_t>(chunk.size());
+            // Decided once for the step: the other requests run between its layers.
+            const auto n      = static_cast<std::uint32_t>(chunk.size());
             const auto others = make_between<typename Instance::Executor::Between>(
-                interleaves(r, n),
-                [&](double share) { between_layers(r, n, share); });
+                interleaves(r, n), [&](double share) { between_layers(r, n, share); });
             if (others) {
-                // Decided once for the step: the other requests run between its layers.
-                if constexpr (kWholeUnits) {
-                    r.vision_seconds += instance.forward_units(
-                        r.slot, models::qwen3_5::PreparedPromptAccess::view(r.prompt), r.prefilled,
-                        chunk, logit_rows, state_at, encoded_media, &*others);
-                } else if constexpr (kCarriesImages) {
-                    executor.forward(r.slot, chunk, logit_rows, {}, state_at, &*others);
-                } else {
-                    executor.forward(r.slot, chunk, logit_rows, state_at, &*others);
-                }
+                prompt_call(r, chunk, logit_rows, state_at, &*others);
                 return;
             }
         }
+        prompt_call(r, chunk, logit_rows, state_at);
+    }
+
+    // The executor's call for that step, with its `between` when it pauses.
+    template <class... Between>
+    void prompt_call(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
+                     std::uint32_t state_at, const Between*... between) {
+        auto& executor = *instance.executor;
         using enum PromptCallShape;
         constexpr PromptCallShape shape = prompt_call_shape<Instance>();
         if constexpr (shape == WholeUnits) {
             r.vision_seconds += instance.forward_units(
                 r.slot, models::qwen3_5::PreparedPromptAccess::view(r.prompt), r.prefilled, chunk,
-                logit_rows, state_at, encoded_media);
+                logit_rows, state_at, encoded_media, between...);
         } else if constexpr (shape == NextPromptCall) {
             const auto end      = r.prefilled + static_cast<std::uint32_t>(chunk.size());
             const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
@@ -1928,13 +1926,13 @@ struct SequenceCore<Instance>::Impl {
                 next = {std::span<const TokenId>(r.prompt_tokens).subspan(end, n), next_images};
             }
             executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end), state_at,
-                             next);
+                             next, between...);
         } else if constexpr (shape == CarriesImages) {
             const auto end = r.prefilled + static_cast<std::uint32_t>(chunk.size());
             executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end),
-                             state_at);
+                             state_at, between...);
         } else if constexpr (shape == StateAt) {
-            executor.forward(r.slot, chunk, logit_rows, state_at);
+            executor.forward(r.slot, chunk, logit_rows, state_at, between...);
         } else {
             executor.forward(r.slot, chunk, logit_rows);
         }

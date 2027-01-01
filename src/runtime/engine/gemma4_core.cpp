@@ -65,28 +65,6 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument("Gemma 4 sizes its own prefill steps; --prefill-stall-budget-ms "
                                     "applies to Qwen3.5-family models");
     }
-    if (options.interleave_prompts) {
-        if (options.tensor_parallel || device.size() != 1) {
-            throw std::invalid_argument("Gemma 4: --interleave-prompts runs on one device");
-        }
-        if (options.kv_page_budget_mib != 0) {
-            throw std::invalid_argument(
-                "Gemma 4: --interleave-prompts cannot use --kv-page-budget");
-        }
-        if (options.expert_residency == ExpertResidency::Device) {
-            throw std::invalid_argument(
-                "Gemma 4: --interleave-prompts requires --expert-residency host or disk");
-        }
-        if (options.expert_cache_bytes) {
-            throw std::invalid_argument(
-                "Gemma 4: --interleave-prompts needs an elastic expert cache, not "
-                "--expert-cache-mib");
-        }
-        if (options.max_concurrency == 1) {
-            throw std::invalid_argument(
-                "Gemma 4: --interleave-prompts requires --max-concurrency at least 2");
-        }
-    }
     // The vision tower on the device or, with --vision-residency cpu, on CPU threads; its soft
     // tokens per image or video frame are bounded by --vision-max-merged (Gemma's budgets 70 to
     // 1120).
@@ -126,11 +104,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                     "drafter (--spec dspine --draft-model) or the artifact's "
                                     "DFlash or DSpark drafter (--spec dflash, --spec dspark)");
     }
-    if (options.interleave_prompts && block) {
-        throw std::invalid_argument(
-            "Gemma 4: --interleave-prompts supports its assistant (--spec mtp) or --spec none, "
-            "not a masked-block drafter");
-    }
+    check_interleaved_prompts(options, device, "Gemma 4", block ? "a masked-block drafter" : "");
     if ((mtp || block) && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument(std::string("Gemma 4: --spec ") + spec +
                                     " requires --draft-tokens in [1,7]");

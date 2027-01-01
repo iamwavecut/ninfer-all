@@ -56,6 +56,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -158,6 +159,8 @@ struct ExecutorOptions {
     // A prompt call given its sequence's next prompt call (forward's `next`) reads that call's
     // Engram rows into a second pinned buffer while it computes.
     bool engram_read_ahead = true;
+    // --interleave-prompts: prompt calls may pause between their blocks (Executor::Between).
+    bool interleave_prompts = false;
     // Prompt calls may carry images (a model loaded with its vision tower): the prompt positions
     // an image's span takes at most, which size the tower's scratch. 0: text only.
     std::uint32_t image_cells = 0;
@@ -337,9 +340,28 @@ public:
     // (resumable() false); one whose rows a later call needs but an earlier call skipped throws
     // std::logic_error. `next`, when the caller knows it, is the sequence's next prompt call
     // (ExecutorOptions::engram_read_ahead).
+    //
+    // `between` (ExecutorOptions::interleave_prompts): called between the blocks of a text call of
+    // kLendTokens tokens or more, with the share of the call's blocks run since the last call. It
+    // may run any other sequence's work, of kept_tokens() tokens a call at most; not `sequence`'s.
+    // The call's rows wait in memory borrowed from the elastic expert cache. A call whose rows the
+    // cache cannot lend runs through.
+    using Between = std::function<void(double share)>;
+    // The fewest tokens of a prompt call that pauses between its blocks.
+    static constexpr std::uint32_t kLendTokens = 512;
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
-                 std::uint32_t state_at = 0, NextPromptCall next = {});
+                 std::uint32_t state_at = 0, NextPromptCall next = {},
+                 const Between* between = nullptr);
+    // The prompt tokens whose memory stays reserved while the sequences decode: a prompt chunk. A
+    // wider call borrows its rows' memory from an elastic expert cache.
+    [[nodiscard]] std::uint32_t kept_tokens() const noexcept;
+    // The bytes that sequence `sequence` needs mapped to back its compressed caches to position
+    // `end`, without mapping anything: 0 when they already are, or when the caches do not grow.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const;
+    // Whether the device has room now for `bytes` of attention caches beside any memory a pausing
+    // prompt holds borrowed, keeping the launch reserve free.
+    [[nodiscard]] bool can_map(std::size_t bytes) const;
     // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
     // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
     // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its

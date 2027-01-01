@@ -325,9 +325,8 @@ blocks so other requests can run there. Its KV caches are fixed, and it needs no
 `--max-concurrency` at least 2 and supports `--spec none` or context lookup (`--lookup-ngram N`);
 the DFly2 drafter, `--kv-page-budget`, device experts, fixed expert caches and multi-device runs
 are refused at startup. Prompt spans stay off while the option is on, and image prompts do not
-pause. Use `--spec none` (or `--spec none --lookup-ngram N`) explicitly: with host experts and at
-most eight slots, automatic `--spec` on an artifact carrying DFly2 selects the DFly2 drafter, which
-is refused ([execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+pause. Without `--spec` the server then drafts by context lookup alone, also where the artifact
+carries DFly2 ([execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
 
 With `--tensor-parallel`, experts in host memory or files are divided too: each device serves a run of
 consecutive experts of every block from its own cache, over its own bus and with its own CPU threads

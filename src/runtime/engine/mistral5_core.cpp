@@ -67,24 +67,6 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
     const bool pipeline = !options.tensor_parallel && device.size() > 1;
-    if (options.interleave_prompts && device.size() != 1) {
-        throw std::invalid_argument("Mistral 5: --interleave-prompts pauses prompt steps on one "
-                                    "device; pipeline stages and --tensor-parallel do not pause "
-                                    "between their layers");
-    }
-    if (options.interleave_prompts && vmm::granularity(device.rank(0).device) == 0) {
-        throw std::invalid_argument(
-            "--interleave-prompts: Mistral 5 borrows a prompt step's memory from an elastic expert "
-            "cache, which needs the device's virtual memory management");
-    }
-    if (options.interleave_prompts &&
-        (options.expert_residency == ExpertResidency::Device || options.expert_cache_bytes ||
-         options.kv_page_budget_mib)) {
-        throw std::invalid_argument(
-            "--interleave-prompts: Mistral 5 pauses between prompt layers beside an elastic "
-            "expert cache (--expert-residency host or disk, --expert-cache-mib auto, no "
-            "--kv-page-budget)");
-    }
     if (options.tensor_parallel ? device.size() < 2 : device.size() > 2) {
         throw std::invalid_argument("Mistral 5 runs on one GPU, in pipeline stages on two, or "
                                     "divides its routed experts over several with "
@@ -123,11 +105,15 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
-    if (options.interleave_prompts && form == models::mistral5::KvForm::Index) {
-        throw std::invalid_argument(
-            "--interleave-prompts: sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2) seals pages as a "
-            "prompt step runs and does not pause; use another --kv-dtype");
+    if (options.interleave_prompts && vmm::granularity(device.rank(0).device) == 0) {
+        throw std::invalid_argument("Mistral 5: --interleave-prompts needs the device's virtual "
+                                    "memory management, by which the expert cache lends memory");
     }
+    // Sealed pages form as a prompt step runs.
+    check_interleaved_prompts(options, device, "Mistral 5",
+                              form == models::mistral5::KvForm::Index
+                                  ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
+                                  : "");
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument(

@@ -159,16 +159,18 @@ EngineOptions with_family_vision(EngineOptions options) {
 }
 
 // The shared scheduler pauses a prompt step between its layers only where the family's executor
-// pauses there (Executor::Between). So far Mistral 5, Flint, Gemma 4, Inkling 2 and Hy4-Flash do.
+// pauses there (Executor::Between): Mistral 5, Flint, Gemma 4, Inkling 2, Hy4-Flash and
+// DeepSeek-V4.1 do.
 EngineOptions with_family_scheduling(EngineOptions options) {
     if (options.interleave_prompts && !runtime::is_mistral5_artifact(options.artifact_path) &&
         !runtime::is_gemma4_artifact(options.artifact_path) &&
         !runtime::is_flint_artifact(options.artifact_path) &&
         !runtime::is_inkling2_artifact(options.artifact_path) &&
-        !runtime::is_hy4_flash_artifact(options.artifact_path)) {
+        !runtime::is_hy4_flash_artifact(options.artifact_path) &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--interleave-prompts: only Mistral 5, Flint, Gemma 4, Inkling 2 and Hy4-Flash pause "
-            "between the layers of a prompt step");
+            "--interleave-prompts: only Mistral 5, Flint, Gemma 4, Inkling 2, Hy4-Flash and "
+            "DeepSeek-V4.1 pause between the layers of a prompt step");
     }
     return options;
 }
@@ -571,7 +573,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // for one client, 51.1 against 37.6 for two and 57.1 against 53.4 for four, chat 4% faster
         // for one and 3% slower for two and four.
         if (!drafts_hy4_flash(options)) { return options; }
+        // A prompt step that pauses between its blocks does not run beside the draft model.
         const bool drafter =
+            !options.interleave_prompts &&
             artifact::Reader(options.artifact_path).directory().components.contains("dfly2");
         if (drafter) { speculative.backend = SpeculativeBackend::DFly2; }
         if (speculative.lookup_ngram == 0) {

@@ -197,33 +197,32 @@ arrival order ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/doc
 ### Interleaving a long prompt
 
 `ninfer-serve --interleave-prompts` (off by default) lets a prompt step pause between its layers
-so that the other requests run there, instead of waiting out the whole step. Mistral 5, Flint,
-Gemma 4, Inkling 2 and Hy4-Flash pause. Mistral 5, Flint, Gemma 4 and Inkling 2 run on one device
-beside an elastic expert cache (`--expert-residency host` or `disk`, without a fixed
-`--expert-cache-mib`) on a device whose driver maps virtual memory (VMM). Hy4-Flash runs on one
-device with host or disk experts (`--expert-residency host` or `disk`, without a fixed
-`--expert-cache-mib`); its KV caches are fixed, and it needs no VMM. Flint accepts `--spec none`
-or context lookup (`--lookup-ngram`); Gemma 4 accepts its assistant (`--spec mtp`) or `--spec
-none`; Inkling 2 and Hy4-Flash accept `--spec none` or context lookup.
+so that the other requests run there, instead of waiting out the whole step. Mistral 5,
+DeepSeek-V4.1, Flint, Gemma 4, Inkling 2 and Hy4-Flash pause, on one device with host or disk
+experts (`--expert-residency host` or `disk`) and two or more requests (`--max-concurrency`). All but
+Hy4-Flash, whose KV caches are fixed, do so beside an elastic expert cache on a device whose driver
+maps virtual memory (VMM). Every family accepts `--spec none` and the context
+lookup it has (`--lookup-ngram`); Mistral 5 and Gemma 4 also accept their own drafts (`--spec mtp`),
+and DeepSeek-V4.1 its DSpark drafter (`--spec dspark`).
 
 Startup refuses the option for the other families, for `--expert-residency device`, a fixed
 `--expert-cache-mib`, `--kv-page-budget`, sealed KV (`--kv-dtype sk4v4`, `sk4v2` or `sk2v2`),
-pipeline stages and `--tensor-parallel`. It also refuses dense Gemma 4 (31B), masked-block Gemma 4
-drafters, shared context on Flint, Gemma 4 and Inkling 2, the DSpine drafter on Flint, Inkling 2's
-drafters (DSpark, DSpine, DFlash2, EAGLE-3) and LoopCD, and DFly2 on Hy4-Flash. Flint, Gemma 4,
-Inkling 2 and Hy4-Flash also require `--max-concurrency` at least 2. Gemma 4, Flint, Inkling 2 and
-Hy4-Flash run prompt steps in single chunks while the option is on (Mistral 5 keeps its prompt
-spans), and Inkling 2 pauses between its main visits. Prompts carrying images or video do not pause
-on any family.
+`--max-concurrency 1`, pipeline stages and `--tensor-parallel`. It also refuses dense Gemma 4 (31B),
+masked-block Gemma 4 drafters, shared context on Flint, Gemma 4 and Inkling 2, the DSpine drafter on
+Flint and DeepSeek-V4.1, Inkling 2's drafters (DSpark, DSpine, DFlash2, EAGLE-3) and LoopCD, and
+DFly2 on Hy4-Flash. Gemma 4, Flint, Inkling 2 and Hy4-Flash run prompt steps in single chunks while
+the option is on (Mistral 5 and DeepSeek-V4.1 keep their prompt spans), and Inkling 2 pauses between
+its main visits. Prompts carrying images or video do not pause on any family.
 
-A step of 512 tokens or more pauses while another request is generating. Alone, only Mistral 5
-pauses, when its step is wider than the tokens its memory keeps reserved. Between two layers the
+A step of 512 tokens or more pauses while another request is generating. Alone, only Mistral 5 and
+DeepSeek-V4.1 pause, when a step is wider than the tokens their memory keeps reserved. Between two
+layers the
 scheduler admits a waiting request when the memory left beside the paused step can hold its prompt
 KV, advances the shortest eligible active plain-text prompt (at most 8,192 tokens left) by up to
 the executor's between-step limit (at most 2,048 tokens), and runs the decode rounds the layers so
 far have earned; a prompt step that pauses therefore runs alone instead of in a shared prompt
-pass. Mistral 5 keeps its borrowed rows and workspace and sets them aside for the work between its
-layers, which uses the workspace kept reserved for decoding; Gemma 4, Flint, Inkling 2 and
+pass. Mistral 5 and DeepSeek-V4.1 keep a paused step's rows in memory borrowed from the expert cache,
+and the work between its layers uses the workspace kept reserved for decoding; Gemma 4, Flint, Inkling 2 and
 Hy4-Flash keep their paused prompt rows in dedicated buffers and restage their tokens and
 positions, rebuilding masks where needed, after each pause. A prompt step that cannot borrow its
 memory runs through without pausing and pays the decode rounds it skipped later, one per loop
@@ -281,7 +280,7 @@ interleaving to 0.73 s with it (chat 17.55 vs 22.69 s, long first token 15.3 vs 
 reply matched the alone run. With `--lookup-ngram 8`, the gap fell from 9.42 s to 0.75 s (chat 17.56
 vs 22.91 s, long 15.2 vs 20.5 s); the long wording differed by one word between the alone and busy
 arms even with interleaving off, so that arm's parity is model concurrency nondeterminism, not a
-pause failure. Hy4-Flash's default `--spec` choice (DFly2) is refused; pass `--spec none`.
+pause failure.
 
 ### No waiting requests
 
