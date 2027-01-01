@@ -170,6 +170,11 @@ projection's, which the Turing image has too. Its projection weights take the
 panel layout on the ranks whose device runs Volta's code (`apply_device_layouts`). Its route
 catalog holds the GDN prefill switches alone.
 
+The prompt kernels of `sparse_moe` stage FP16 weights and FP16 columns in the Volta image and multiply
+them as 8x8x4 products (`ops/common/sm70_f16_tile.cuh`). Code for these tiles tests
+`NINFER_VOLTA_DEVICE`: `NINFER_SM70_DEVICE` covers Pascal too, whose image keeps the BF16 tiles and
+multiplies them in FP32. `moe_experts_native` multiplies BF16 operands in FP32 on both.
+
 ### Ada FP8 (`89`)
 
 Both release matrices include `89`. CMake uses the requested architectures to enable

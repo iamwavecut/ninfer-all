@@ -188,6 +188,9 @@ forms of those instructions and Turing shapes of the kernels that do not fit
   FP16 roundings, and every attention PV product with BF16 values rounds the probabilities to
   FP16. The hyper-connection and router products of Qwen4 and Flash-Next over prompt chunks, and
   Mistral 5 Nano's projections over them, run in FP16 as on Volta ([below](#tesla-v100-sm_70)).
+- Prompts of more than 46 tokens through native Q4, Q5, Q6 and Q8 experts decode the weights to
+  FP16. An expert call of 47 to 2,048 tokens takes 3.1 to 8.5 ms with Q4 and Q5 or Q6, and 3.7 to
+  12.3 ms with Q8, on an RTX 2080 Ti at 250 W (2027-01-01).
 - Every model, KV format and drafter runs. The Linear routes come from the legacy table only, and
   `NINFER_LINEAR_ROUTES=unified` is refused.
 
@@ -276,6 +279,10 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
   each lane decodes its row's GGUF slices into FP16 fragments, and the activation is an FP16 plane
   with one power-of-two factor per column, which keeps BF16's range (`ggml_bridge_sm70.cuh`). Gemma 4 26B-A4B QAT on one Tesla V100-SXM2
   prefills a 9,705-token prompt at 3,422 tok/s against 2,499 with `dp4a` (+37%; 2026-10-27).
+- **Native experts** (Q4, Q5, Q6 and Q8) over prompts of more than 46 tokens decode their weights to
+  FP16 tiles and multiply them on the tensor cores, with the activations as FP16 columns. An expert
+  call of 47 to 2,048 tokens takes 1.5 to 6.7 ms with Q4 and Q5 or Q6, and 2.0 to 8.9 ms with Q8, on
+  a Tesla V100 PCIe at 250 W (2027-01-01).
 - **Attention** of every KV format runs on Volta's tensor cores with FP32 accumulation. Decode and
   verification use a Volta kernel that decodes each format's keys and values to FP16 as it loads
   them (32 dimensions of a quantized row a load), with the same fused append, splits and reducers
@@ -287,7 +294,7 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
   call's workspace and multiplied by cuBLAS with FP32 accumulation. cuBLAS runs BF16 operands on
   this card without its tensor cores.
 - **BF16 values beyond FP16's range.** Volta's tensor cores take FP16 operands, which saturate at
-  +-65504. Where a BF16 activation of a dense projection, hyper-connection or router, or a query,
+  +-65504. Where a BF16 activation of a dense projection, expert, hyper-connection or router, or a query,
   key or value of attention over a BF16 cache, is beyond that (magnitude 2^16 or more), the
   conversion flags its 64-value chunk, column or key tile, and the product adds in FP32 what the
   saturation took: a projection adds the weights times the excess, and attention forms the tile's
