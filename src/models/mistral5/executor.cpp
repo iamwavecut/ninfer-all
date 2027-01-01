@@ -32,6 +32,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ops/common/bf16_lt.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -69,7 +70,10 @@ void check_blas(cublasStatus_t status) {
 struct Blas {
     cublasHandle_t handle{};
 
-    Blas() { check_blas(cublasCreate(&handle)); }
+    Blas() {
+        check_blas(cublasCreate(&handle));
+        check_blas(cublasSetMathMode(handle, ops::detail::kFullSums));
+    }
 
     Blas(Blas&& other) noexcept : handle(std::exchange(other.handle, nullptr)) {}
 

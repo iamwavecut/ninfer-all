@@ -5,11 +5,14 @@
 // its input behind a long fill and multiplies it, while the other opens calls on an idle stream
 // without a pause: a product that slips onto that stream runs at once and reads the input of the
 // round before, as 918 of 2,000 did on an RTX 3090 without the lock.
+//
+// And BF16 rows out of a product are its FP32 sums rounded once, however cuBLAS divides the work.
 
 #include "core/device_buffer.h"
 #include "core/tensor.h"
 #include "ninfer/ops/linear.h"
 #include "ops/common/cublas_call.h"
+#include "ops/common/device_tier.h"
 #include "ops/direct_bf16_weight.h"
 #include "ops/op_tester.h"
 
@@ -24,6 +27,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <utility>
@@ -77,7 +81,7 @@ int exclusive_call() {
     cublasMath_t math           = CUBLAS_PEDANTIC_MATH;
     cublasGetPointerMode(call.handle(), &scalars);
     cublasGetMathMode(call.handle(), &math);
-    if (scalars != CUBLAS_POINTER_MODE_HOST || math != CUBLAS_DEFAULT_MATH) {
+    if (scalars != CUBLAS_POINTER_MODE_HOST || math != ops::detail::kFullSums) {
         failures += fail("a call left its modes to the next one");
     }
     return failures;
@@ -145,6 +149,63 @@ int concurrent_products() {
                 " products read the input of the round before");
 }
 
+// Whole numbers, whose sums FP32 holds exactly in any order: each value out is the exact sum's
+// nearest BF16 value. cuBLAS splits both shapes over their inputs on an RTX 4090.
+int rounded_once() {
+    if (ops::current_device_pre_turing() || ops::current_device_turing()) { return 0; }
+    const Stream stream;
+    int failures = 0;
+    for (const auto [rows, tokens, inputs] :
+         {std::array{128, 150, 640}, std::array{1024, 150, 2048}}) {
+        const auto whole = [](std::size_t count, unsigned seed) {
+            std::vector<int> values(count);
+            for (int& v : values) {
+                seed = seed * 1664525U + 1013904223U;
+                v    = int(seed >> 27) - 16;
+            }
+            return values;
+        };
+        const auto weights = whole(std::size_t(rows) * inputs, 7);
+        const auto values  = whole(std::size_t(tokens) * inputs, 11);
+        const auto upload  = [](const std::vector<int>& from) {
+            std::vector<std::uint16_t> bits(from.size());
+            std::ranges::transform(from, bits.begin(), [](int v) { return f32_to_bf16(float(v)); });
+            DeviceBuffer to(bits.size() * 2);
+            to.copy_from_host(bits.data(), to.bytes);
+            return to;
+        };
+        const DeviceBuffer w = upload(weights), x = upload(values);
+        std::vector<std::uint16_t> got(std::size_t(rows) * tokens);
+        DeviceBuffer y(got.size() * 2);
+        const float one = 1.0F, zero = 0.0F;
+        {
+            const ops::detail::CublasCall call(stream);
+            const auto status =
+                cublasGemmEx(call.handle(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, inputs, &one,
+                             w.p, CUDA_R_16BF, inputs, x.p, CUDA_R_16BF, inputs, &zero, y.p,
+                             CUDA_R_16BF, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (status != CUBLAS_STATUS_SUCCESS) { return fail("a product with BF16 rows out"); }
+        }
+        cuda_check(cudaStreamSynchronize(stream), "product");
+        y.copy_to_host(got.data(), y.bytes);
+        std::size_t wrong = 0;
+        for (int t = 0; t < tokens; ++t) {
+            for (int r = 0; r < rows; ++r) {
+                const int* a  = weights.data() + std::size_t(r) * inputs;
+                const int* b  = values.data() + std::size_t(t) * inputs;
+                const int sum = std::inner_product(a, a + inputs, b, 0);
+                wrong += bf16_to_f32(got[std::size_t(t) * rows + r]) !=
+                         bf16_to_f32(f32_to_bf16(float(sum)));
+            }
+        }
+        if (wrong != 0) {
+            failures += fail(std::to_string(wrong) + " of " + std::to_string(got.size()) +
+                             " values of a product are not its sum rounded once");
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -153,8 +214,8 @@ int main() {
         return 77;
     }
     try {
-        const int failures = concurrent_products() + exclusive_call();
-        if (failures == 0) { std::cout << "cuBLAS calls of two threads: OK\n"; }
+        const int failures = concurrent_products() + exclusive_call() + rounded_once();
+        if (failures == 0) { std::cout << "cuBLAS calls: OK\n"; }
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
