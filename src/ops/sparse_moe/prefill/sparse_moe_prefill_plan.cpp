@@ -28,8 +28,8 @@ CodecPrefillPolicy codec_prefill_policy(QType routed_gate_up, QType routed_down)
         }
     }
     if (routed_gate_up == QType::Q8_G32_FP16 && routed_down == QType::Q8_G32_FP16) {
-        // The prefill tiles are BF16 tensor-core products. Cards without those form them from
-        // slower ones, and Small-T stays ahead for every count that it takes.
+        // The prefill tiles are BF16 tensor-core products. Cards without those multiply FP16 tiles,
+        // or FP32 values on Pascal, and Small-T stays ahead for every count that it takes.
         const bool tiles = !current_device_pre_turing() && !current_device_turing();
         return {tiles ? kSparseMoePrefillQ8Q8Min : kSparseMoeSmallTMax + 1,
                 "sparse_moe/prefill/q8-q8"};
@@ -59,6 +59,14 @@ SparseMoeCandidate sparse_moe_prefill_tile_candidate(std::int32_t tokens, QType 
     if (tile == "narrow") { return SparseMoeCandidate::PrefillNarrow; }
     if (tile == "wide") { return SparseMoeCandidate::PrefillWide; }
     return requested;
+}
+
+std::int32_t sparse_moe_prefill_wide_min() noexcept {
+    // Cards without BF16 tensor cores spend more of a tile on its weights, and wide tiles pay from
+    // fewer tokens. With recorded-like routes they took 23% to 42% off an RTX 2080 Ti's calls of 64
+    // to 640 tokens, 3% to 15% off a Tesla P40's, and 4% to 9% off a Tesla V100's from 384.
+    if (current_device_pascal() || current_device_turing()) { return 64; }
+    return current_device_volta() ? 384 : kSparseMoePrefillWideMin;
 }
 
 std::int32_t sparse_moe_prefill_builtin_min_tokens(QType routed_gate_up,

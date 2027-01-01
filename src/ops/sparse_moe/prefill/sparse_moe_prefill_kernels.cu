@@ -2333,7 +2333,7 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
 
         const bool wide_plan = candidate == SparseMoeCandidate::PrefillWide ||
                                (candidate != SparseMoeCandidate::PrefillNarrow &&
-                                tokens >= kSparseMoePrefillWideMin);
+                                tokens >= sparse_moe_prefill_wide_min());
         // The NVFP4 tile is 64 columns wide at every token count, so its jobs have to be too.
         const int route_job_bn = nvfp4 ? kNvfp4JobColumns : (wide_plan ? 64 : 32);
         // The scan emits one route job per nonempty column tile of an expert, so it cannot

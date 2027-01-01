@@ -184,13 +184,15 @@ forms of those instructions and Turing shapes of the kernels that do not fit
 - Integer routes (the T2 ternary projections, A8 activations, INT8-family attention, GGUF `dp4a`
   and MMQ kernels) and FP16 routes run on the native tensor cores.
 - BF16 products run on FP16 tensor cores for every output whose operands are FP16 values, and in
-  FP32 for the others; no value is narrowed. BF16-cache attention multiplies Q, K and V as their
+  FP32 for the others, without narrowing a value. BF16-cache attention multiplies Q, K and V as their
   FP16 roundings, and every attention PV product with BF16 values rounds the probabilities to
   FP16. The hyper-connection and router products of Qwen4 and Flash-Next over prompt chunks, and
   Mistral 5 Nano's projections over them, run in FP16 as on Volta ([below](#tesla-v100-sm_70)).
-- Prompts of more than 46 tokens through native Q4, Q5, Q6 and Q8 experts decode the weights to
-  FP16. An expert call of 47 to 2,048 tokens takes 3.1 to 8.5 ms with Q4 and Q5 or Q6, and 3.7 to
-  12.3 ms with Q8, on an RTX 2080 Ti at 250 W (2027-01-01).
+- Prompts of more than 46 tokens through the native experts of Qwen3.6-35B-A3B (Q4, Q5, Q6 and Q8)
+  multiply FP16 weights by FP16 activations: an activation below 2^-14 changes by at most 2^-25, and
+  a column with a value beyond FP16's range takes the FP32 product. An expert call of 47 to
+  2,048 tokens takes 2.5 to 8.5 ms with Q4 and Q5 or Q6, and 3.7 to 12.3 ms with Q8, on an
+  RTX 2080 Ti at 250 W (2027-01-01).
 - Every model, KV format and drafter runs. The Linear routes come from the legacy table only, and
   `NINFER_LINEAR_ROUTES=unified` is refused.
 
@@ -279,7 +281,7 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
   each lane decodes its row's GGUF slices into FP16 fragments, and the activation is an FP16 plane
   with one power-of-two factor per column, which keeps BF16's range (`ggml_bridge_sm70.cuh`). Gemma 4 26B-A4B QAT on one Tesla V100-SXM2
   prefills a 9,705-token prompt at 3,422 tok/s against 2,499 with `dp4a` (+37%; 2026-10-27).
-- **Native experts** (Q4, Q5, Q6 and Q8) over prompts of more than 46 tokens decode their weights to
+- **Native experts of Qwen3.6-35B-A3B** (Q4, Q5, Q6 and Q8) over prompts of more than 46 tokens decode their weights to
   FP16 tiles and multiply them on the tensor cores, with the activations as FP16 columns. An expert
   call of 47 to 2,048 tokens takes 1.5 to 6.7 ms with Q4 and Q5 or Q6, and 2.0 to 8.9 ms with Q8, on
   a Tesla V100 PCIe at 250 W (2027-01-01).
@@ -342,6 +344,10 @@ tensor cores or >48 KiB shared memory:
   saturation; from 65 columns (`NINFER_SM70_CUBLAS_MIN`) they dequantize into 32 MiB slabs and call
   `cublasGemmEx` with FP32 accumulation. T2 projections at 1–8 columns keep the `dp4a` integer route
   on `sm_61` (and software emulation on `sm_60`).
+- **Native experts of Qwen3.6-35B-A3B**: Q4, Q5 and Q6 codes are formed in FP32, because GeForce cards
+  and the Tesla P40 and P4 run FP16 arithmetic at 1/64 of the FP32 rate. On a Tesla P40 at 250 W
+  (2027-01-01) an expert call with Q4 and Q5 takes 0.10 ms at one token, 0.52 ms at 8 and 2.4 ms at 44.
+  Longer prompts multiply BF16 tiles in FP32: 12.5 ms at 47 tokens and 49.6 ms at 2,048.
 - **GGUF projections and FlashAttention**: `sm_61` keeps NInfer's native `dp4a` MMQ/MMVQ routes
   (rather than Volta's FP16 tensor-core GGUF paths). GGUF FlashAttention uses a native <=48 KiB FP32
   SIMT kernel (`src/ops/linear/gguf/ggml_fattn_pascal.cuh`) across all KV formats and head dimensions
