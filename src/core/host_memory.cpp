@@ -2,6 +2,8 @@
 
 #include "core/cgroup.h"
 #include "core/device.h"
+#include "core/device_launch.h"
+#include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 
 #include <algorithm>
@@ -487,6 +489,24 @@ std::optional<LocalVideoMemory> local_video_memory_bytes(const void* luid) noexc
     (void)luid;
     return std::nullopt;
 #endif
+}
+
+std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context) {
+    std::vector<std::uint64_t> out(context.size(), 0);
+    for (std::size_t rank = 0; rank < context.size(); ++rank) {
+        std::size_t sharing = 0;
+        for (std::size_t other = 0; other < context.size(); ++other) {
+            if (context.same_physical_device(rank, other)) { ++sharing; }
+        }
+        DeviceBinding bind(context.rank(rank).device);
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const auto local = serialized_copy_queue()
+                               ? local_video_memory_bytes(context.rank(rank).props.luid)
+                               : std::nullopt;
+        out[rank]        = budgeted_free_bytes(free, local) / sharing;
+    }
+    return out;
 }
 
 std::optional<std::uint64_t> total_host_memory_bytes() noexcept {

@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ninfer {
 
@@ -139,6 +140,10 @@ budgeted_free_bytes(std::uint64_t cuda_free, const std::optional<LocalVideoMemor
         cuda_free + held, LocalVideoMemory{local->usage_bytes - std::min(local->usage_bytes, held),
                                            local->budget_bytes});
 }
+
+// Each rank's free device memory now, shared evenly by the ranks one card holds: CUDA's figure, or
+// under WDDM what this process has left of the card's local budget where that is less.
+[[nodiscard]] std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context);
 
 // The tightest memory limit (not the remainder) any cgroup level above the process sets.
 [[nodiscard]] std::optional<std::uint64_t>

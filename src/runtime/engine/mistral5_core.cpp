@@ -1,5 +1,6 @@
 #include "runtime/engine/mistral5_core.h"
 
+#include "core/host_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "core/vmm.h"

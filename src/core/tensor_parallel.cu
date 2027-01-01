@@ -3,8 +3,6 @@
 #include "core/device_buffer.h"
 #include "core/device_poll.cuh"
 #include "core/device_wait.h"
-#include "core/host_memory.h"
-#include "core/mapped_host_copy.h"
 
 #include <algorithm>
 #include <cstring>
@@ -1172,24 +1170,6 @@ const char* tensor_parallel_form_name(TensorParallelForm form) noexcept {
         return "scatter-flags";
     }
     return "unknown";
-}
-
-std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context) {
-    std::vector<std::uint64_t> out(context.size(), 0);
-    for (std::size_t rank = 0; rank < context.size(); ++rank) {
-        std::size_t sharing = 0;
-        for (std::size_t other = 0; other < context.size(); ++other) {
-            if (context.same_physical_device(rank, other)) { ++sharing; }
-        }
-        DeviceBinding bind(context.rank(rank).device);
-        std::size_t free = 0, total = 0;
-        check(cudaMemGetInfo(&free, &total), "free device memory");
-        const auto local = serialized_copy_queue()
-                               ? local_video_memory_bytes(context.rank(rank).props.luid)
-                               : std::nullopt;
-        out[rank]        = budgeted_free_bytes(free, local) / sharing;
-    }
-    return out;
 }
 
 namespace {
