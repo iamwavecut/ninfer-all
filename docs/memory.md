@@ -224,10 +224,11 @@ paged pool, which [`--kv-capacity`](https://iamwavecut.github.io/ninfer-all/docs
 | Mistral 5 Nano | the attention layers' rows |
 | DeepSeek-V4.1 | the compressed rows |
 | Hy4-Flash | the sparse layers' latent KV and pooled index keys |
-| Inkling 2 | the full-attention visits' quantized planes ([details](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool)) |
+| Inkling 2 | the full-attention visits' quantized planes or sealed pages ([details](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool)) |
 | Flash-Next, Qwen4 | the pages of the shared context store |
 
-Window rings, recurrent and convolution states, checkpoints and workspace stay with each sequence.
+With a [sealed](#sealed-kv) format the pool holds the sealed pages, and each sequence keeps its edge
+rows. Window rings, recurrent and convolution states, checkpoints and workspace stay with each sequence.
 The kernels read the pooled rows at the same addresses as separate caches, so the arithmetic and
 the output of a batch do not change.
 
@@ -248,7 +249,7 @@ and a whole 65,536-token context takes 884 MiB of pages for its 832 MiB of posit
 sequence of `--max-context` positions must fit; startup refuses a smaller budget and names the MiB
 it needs. The pool replaces the
 elastic growth of separate caches, and with host or disk experts the expert cache is sized beside
-it. A [sealed](#sealed-kv) KV is refused except on Inkling 2.
+it.
 
 ```sh
 ninfer-serve Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --max-context 65536 \
