@@ -191,7 +191,7 @@ forms of those instructions and Turing shapes of the kernels that do not fit
 - Prompts of more than 46 tokens through the native experts of Qwen3.6-35B-A3B (Q4, Q5, Q6 and Q8)
   multiply FP16 weights by FP16 activations: an activation below 2^-14 changes by at most 2^-25, and
   a column with a value beyond FP16's range takes the FP32 product. An expert call of 47 to
-  2,048 tokens takes 2.5 to 8.5 ms with Q4 and Q5 or Q6, and 3.7 to 12.3 ms with Q8, on an
+  2,048 tokens takes 2.5 to 9 ms with Q4 and Q5 or Q6, and 3.7 to 14 ms with Q8, on an
   RTX 2080 Ti at 250 W (2027-01-01).
 - Every model, KV format and drafter runs. The Linear routes come from the legacy table only, and
   `NINFER_LINEAR_ROUTES=unified` is refused.
