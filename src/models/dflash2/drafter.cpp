@@ -90,6 +90,13 @@ Drafter::Drafter(const Config& config, Operands operands, Target target,
             "a block of 2..block_size columns");
 }
 
+bool Drafter::place_codebooks(std::size_t reserve) {
+    const Tensor& table     = p_.predecessor_codebook;
+    const std::size_t bytes = std::size_t(table.ne[0]) * table.ne[1] * sizeof(std::uint16_t);
+    return codebooks_.place(p_.predecessor_codebook.data, p_.successor_codebook.data, bytes,
+                            reserve);
+}
+
 void Drafter::materialize(const ContextCall& call, std::span<const CyclicKVCacheLayerView> ring,
                           WorkspaceArena& work, cudaStream_t stream) const {
     const Config& c = config_;

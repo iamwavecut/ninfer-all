@@ -388,6 +388,9 @@ public:
     // the GGUF cache up to its limit or the automatic native cache what each device has
     // free beyond `keep_free_bytes`, as more slots. No effect without one.
     void grow_expert_cache(std::uint64_t keep_free_bytes);
+    // A DFlash2 or DMTP drafter's codebooks on the device where they leave `reserve` bytes free
+    // (dflash2::DeviceCodebooks). Before warm_up(), whose graphs capture the selector.
+    void place_codebooks(std::uint64_t reserve);
     // After warm_up and every other allocation of startup: with device experts and streamed KV,
     // where the executor started without a prompt span, gives it one from what device 0 has free
     // beyond `keep_free_bytes`; prompt_step() and packs_prompts() then report it.

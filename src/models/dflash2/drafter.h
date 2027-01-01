@@ -16,6 +16,7 @@
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/tensor.h"
+#include "models/dflash2/codebooks.h"
 #include "models/dflash2/config.h"
 #include "models/dspine/drafter.h"
 #include "ninfer/ops/weight_input.h"
@@ -106,12 +107,16 @@ public:
                                                               std::size_t head_bytes,
                                                               std::uint32_t share_rows = 0);
 
+    // Device copies of the codebooks where they leave `reserve` bytes free (DeviceCodebooks).
+    bool place_codebooks(std::size_t reserve);
+
     [[nodiscard]] const Config& config() const noexcept { return config_; }
     [[nodiscard]] const Operands& operands() const noexcept { return p_; }
 
 private:
     const Config& config_;
     Operands p_;
+    DeviceCodebooks codebooks_;
     Target target_;
     Share share_;
     std::uint32_t max_context_ = 0;

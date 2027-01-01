@@ -619,7 +619,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const std::string n = "dflash2/";
         ids.context_norm = bf16(n + "context_norm", {h});
         ids.final_norm   = bf16(n + "final_norm", {h});
-        // The selector reads a few codebook rows a round: they stay in mapped host memory.
+        // The selector reads a few codebook rows a round: they stay in mapped host memory, and the
+        // device holds copies where it has room (dflash2::DeviceCodebooks).
         const auto codebook = [&](const std::string& name) {
             return b.direct(n + "candidate_selector/" + name, {fc.vocab_size, rank}, QType::BF16,
                             artifact::Residency::Mapped);

@@ -852,7 +852,15 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         // The first request would otherwise load every kernel it reaches, and requests would take
         // device memory for them and for the CUDA Graphs the warm-up captures.
         StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
-        instance->executor->warm_up();
+        const auto warm_up = [&] {
+            // What the sequences' snapshots, sized below, and the graphs and kernels take.
+            const auto snapshot = instance->executor->snapshot_bytes();
+            instance->executor->place_codebooks(
+                kept * executor.sequences * *std::max_element(snapshot.begin(), snapshot.end()) +
+                kGrowthMargin);
+            instance->executor->warm_up();
+        };
+        warm_up();
         // The snapshots are sized now, beside the sequences' other state. Where a device lacks
         // the room for them, they take pinned host memory instead: a snapshot or restore then
         // crosses the bus (a few milliseconds) and decode is unchanged. On an RTX 3090, A3B's
@@ -896,7 +904,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             if ((instance->executor->memory().streamed_kv && share_pool(what)) ||
                 (!chosen_drafts && pool_fewer(what))) {
                 build_executor();
-                instance->executor->warm_up();
+                warm_up();
                 continue;
             }
             // Fewer sequences also give back their own state.

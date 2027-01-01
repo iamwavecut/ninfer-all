@@ -100,6 +100,23 @@ DFlash2Drafter::DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& co
             "the head and its vocabulary");
 }
 
+bool DFlash2Drafter::place_codebooks(std::size_t reserve) {
+    Weight& predecessor = p_.predecessor_codebook;
+    Weight& successor   = p_.successor_codebook;
+    // Each table is one plane: BF16 rows or Q4_0 blocks.
+    const GgufBlockShape block = gguf_block_shape(predecessor.qtype);
+    const std::size_t row      = block.elements != 0
+                                     ? std::size_t(predecessor.k / block.elements) * block.bytes
+                                     : std::size_t(predecessor.k) * sizeof(std::uint16_t);
+    const std::size_t bytes    = row * std::size_t(predecessor.n);
+    void* before = const_cast<void*>(predecessor.qdata);
+    void* after  = const_cast<void*>(successor.qdata);
+    if (!codebooks_.place(before, after, bytes, reserve)) { return false; }
+    predecessor.payload = predecessor.qdata = before;
+    successor.payload = successor.qdata = after;
+    return true;
+}
+
 void DFlash2Drafter::materialize(const DFlash2ContextCall& call, WorkspaceArena& work,
                                  cudaStream_t stream) const {
     const std::int32_t h = hidden_, w = call.features.ne[1], b = call.features.ne[2];

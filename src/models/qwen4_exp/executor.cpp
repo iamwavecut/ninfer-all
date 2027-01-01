@@ -1461,6 +1461,12 @@ public:
         : dspine_(std::move(dspine)), ring_(std::move(ring)) {}
 
     explicit operator bool() const noexcept { return dflash2_ || dspine_ || dmtp_; }
+    // The selector's codebooks on the device where they leave `reserve` bytes free
+    // (dflash2::DeviceCodebooks). DSpine has none.
+    bool place_codebooks(std::size_t reserve) {
+        return dmtp_ ? dmtp_->place_codebooks(reserve)
+                     : dflash2_ && dflash2_->place_codebooks(reserve);
+    }
     // The executor calls it as it would a pointer to either drafter.
     const MaskedDrafter* operator->() const noexcept { return this; }
 
@@ -15082,6 +15088,16 @@ void Executor::warm_up() {
     impl_->warm_up();
 }
 std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step(); }
+void Executor::place_codebooks(std::uint64_t reserve) {
+    // The device cache of experts kept off the GPU and a streamed KV's prompt span are worth more.
+    if (!impl_->drafter || impl_->memory.streamed_kv ||
+        (!impl_->config.dense() && impl_->model.options().experts != ExpertResidency::Device)) {
+        return;
+    }
+    RankBinding bind(impl_->device, impl_->model.head_rank());
+    (void)impl_->drafter.place_codebooks(reserve);
+}
+
 void Executor::grow_expert_cache(std::uint64_t keep_free_bytes) {
     impl_->settle_mtp();
     impl_->grow_expert_cache(keep_free_bytes);

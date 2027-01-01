@@ -252,7 +252,9 @@ allocation the model owns -- weights, KV cache and recurrent state, workspace, o
 Graphs, block tables and Host caches stay as they are. A resume maps fresh memory at the same
 addresses, uploads the weights and copies the retained state back, so conversations retained before
 the suspend reuse their prefixes afterwards exactly as before. It needs CUDA virtual memory
-management on every device and cannot be combined with `--wddm-evictable-budget`. The other
+management on every device and cannot be combined with `--wddm-evictable-budget`. A DFlash2
+drafter's codebooks stay in host memory on such a server
+([DFlash2 drafting](https://iamwavecut.github.io/ninfer-all/docs/drafting.html)). The other
 families have no suspend and refuse the flag at startup, except where a
 [router](https://iamwavecut.github.io/ninfer-all/docs/routing.html#several-models-router) gives it to all its models.
 

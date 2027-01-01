@@ -854,6 +854,7 @@ struct Executor::Impl {
         if (tower) {
             for (Media& m : media) { m.timer.emplace(device, stream); }
         }
+        if (spine) { spine->place_codebooks(launch_reserve()); }
     }
 
     ~Impl() { ninfer::wait_for_stream(stream); }
