@@ -183,8 +183,10 @@ budget otherwise), together at most `--media-live-mib`, so
 concurrent partial builds cannot deadlock the memory account. A prompt without media does not wait
 for them.
 
-An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
-the prepared token count and configured context ceiling. A media preprocessing resource rejection,
+An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded` with its
+[token count and the limit](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions). A prompt whose text
+alone is too long is refused before its media are prepared, and its count is the text's ("at least"
+so many tokens). A media preprocessing resource rejection,
 such as prepared patches beyond `--media-live-mib`, returns HTTP 400 `media_budget_exceeded`.
 HTTP 413 `request_too_large` means the body exceeded `--max-request-mib` before JSON parsing.
 For a compressed System One request, the limit applies to both the encoded and decoded body.

@@ -33,6 +33,7 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "runtime/contract/context_length.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -2495,7 +2496,7 @@ struct Qwen4ExpCore::Impl {
         if (prompt_n == 0) { throw std::invalid_argument("prepared prompt is empty"); }
         if (prompt_n > max_context) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                               "prepared prompt exceeds Engine max_context");
+                               prompt_too_long(prompt_n, max_context));
         }
         r.admitted = Clock::now();
         if (executor.shared_context()) { hold_context(s, context_grant(r)); }

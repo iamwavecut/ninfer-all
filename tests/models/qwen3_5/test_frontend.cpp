@@ -1,3 +1,4 @@
+#include "runtime/contract/context_length.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/resources.h"
 
@@ -1275,6 +1276,22 @@ int test_context_capacity_guard() {
                       "exact token counting was incorrectly bounded by max_context");
     failures += check(throws_context_length([&] { (void)short_frontend.prepare(input); }),
                       "Frontend accepted a text prompt at max_context + 1");
+    // The refusal counts the whole prompt, up to four contexts.
+    const auto refusal = [&](std::uint32_t context) {
+        ninfer::models::qwen3_5::FrontendOptions options = exact_options;
+        options.max_context                              = context;
+        try {
+            (void)make_frontend(resources(), options).prepare(input);
+        } catch (const ninfer::RequestError& error) { return std::string(error.what()); }
+        return std::string();
+    };
+    for (const std::uint32_t context : {exact_count - 1U, (exact_count + 3U) / 4U}) {
+        failures += check(refusal(context) ==
+                              ninfer::runtime::prompt_too_long(exact_count, context),
+                          "a refused prompt was not counted whole");
+    }
+    failures += check(refusal(1) == ninfer::runtime::prompt_too_long(4, 1, true),
+                      "a prompt past the counted contexts was not reported as at least that long");
 
     std::vector<ninfer::TokenId> exact_tokens(exact_count, 0);
     failures += check(exact.prepare_tokens(exact_tokens).summary().prompt_tokens == exact_count,

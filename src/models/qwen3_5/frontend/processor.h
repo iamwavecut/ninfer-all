@@ -335,6 +335,11 @@ encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                      MediaPads pads             = kQwenMediaPads,
                      SampledRuns* sampled       = nullptr);
 
+// Refuses `rendered`, which takes more tokens than the `room` that `max_context` leaves it, and says
+// how many it takes (runtime::prompt_too_long).
+[[noreturn]] void throw_prompt_too_long(const Tokenizer& tokenizer, const RenderedChat& rendered,
+                                        MediaPads pads, std::size_t room, std::size_t max_context);
+
 // The tokens a prompt of at most `maximum_prompt_tokens` takes with `sampled` runs; a longer one
 // counts in the tokenizer's tokens.
 [[nodiscard]] std::size_t count_rendered_chat(const Tokenizer& tokenizer,

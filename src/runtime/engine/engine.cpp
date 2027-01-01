@@ -19,6 +19,7 @@
 #include "core/nvtx.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "runtime/contract/context_length.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/idle_profile.h"
@@ -1109,11 +1110,6 @@ void require_own_core_concurrency(const EngineOptions& options, const char* fami
                                     " requests at once; max_concurrency is " +
                                     std::to_string(options.max_concurrency));
     }
-}
-
-std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_context) {
-    return "prepared prompt has " + std::to_string(prompt_tokens) +
-           " tokens, exceeding Engine max_context " + std::to_string(max_context);
 }
 
 } // namespace
@@ -2284,7 +2280,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids, bool allow
     runtime::IdleProfile::Admission admission(impl_->idle);
     if (token_ids.size() > impl_->capacity()) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           context_capacity_error(token_ids.size(), impl_->capacity()));
+                           runtime::prompt_too_long(token_ids.size(), impl_->capacity()));
     }
     auto prepared = impl_->frontend().prepare_tokens(std::move(token_ids), allow_prefix_identity,
                                                      anchor_prompt_end, speculative_drafting, lora);
@@ -2305,7 +2301,7 @@ PreparedPrompt Engine::append_read_tokens(PreparedPrompt prompt,
     const auto previous = prompt.impl_->summary.prompt_tokens;
     if (previous > impl_->capacity() || tokens.size() > impl_->capacity() - previous) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           context_capacity_error(previous + tokens.size(), impl_->capacity()));
+                           runtime::prompt_too_long(previous + tokens.size(), impl_->capacity()));
     }
     auto prepared = impl_->frontend().append_read_tokens(std::move(prompt.impl_->value), tokens);
     prompt.impl_->summary = prepared.summary();
@@ -2449,7 +2445,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
         if (entry.summary.prompt_tokens > impl_->options.max_context) {
             throw RequestError(
                 RequestErrorKind::ContextLengthExceeded,
-                context_capacity_error(entry.summary.prompt_tokens, impl_->options.max_context));
+                runtime::prompt_too_long(entry.summary.prompt_tokens, impl_->options.max_context));
         }
         if (entry.options.execution.prompt_logprobs && !scores_prompts()) {
             throw std::invalid_argument(
@@ -2572,7 +2568,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
         }
         if (branch.prompt.impl_->summary.prompt_tokens > impl_->options.max_context) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                               context_capacity_error(branch.prompt.impl_->summary.prompt_tokens,
+                               runtime::prompt_too_long(branch.prompt.impl_->summary.prompt_tokens,
                                                       impl_->options.max_context));
         }
         if (index == 0) {
