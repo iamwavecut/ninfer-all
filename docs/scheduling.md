@@ -198,33 +198,38 @@ arrival order ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/doc
 
 `ninfer-serve --interleave-prompts` (off by default) lets a prompt step pause between its layers
 so that the other requests run there, instead of waiting out the whole step. Mistral 5, Flint,
-Gemma 4, Inkling 2 and Hy4-Flash pause: Mistral 5 on one device beside an elastic expert cache
-(`--expert-residency host` or `disk` without a fixed `--expert-cache-mib`) on a device whose driver
-maps virtual memory (VMM); Flint, Gemma 4's routed-expert artifacts (26B-A4B), Inkling 2 and
-Hy4-Flash on the same terms. Flint accepts `--spec none` or context lookup (`--lookup-ngram`);
-Gemma 4 accepts its assistant (`--spec mtp`) or `--spec none`, and dense Gemma 4 (31B) refuses;
-Inkling 2 accepts `--spec none` or context lookup and refuses its drafters (DSpark, DSpine, DFlash2,
-EAGLE-3) and LoopCD; Hy4-Flash accepts `--spec none` or context lookup and refuses DFly2. Startup
-refuses the option for the other families, for pipeline stages and for `--tensor-parallel`, for
-`--kv-page-budget` and for sealed KV (`--kv-dtype sk4v4`, `sk4v2` or `sk2v2`); Flint also refuses
-the DSpine drafter, shared context and `--max-concurrency 1`; Gemma 4 also refuses masked-block
-drafters, shared context and `--max-concurrency 1`; Inkling 2 also refuses drafters, LoopCD, shared
-context and `--max-concurrency 1`; Hy4-Flash also refuses DFly2, device experts, fixed expert
-caches and `--max-concurrency 1`. All run prompt steps in single chunks while the option is on,
-Inkling 2 pauses between its main visits, and image prompts do not pause on Inkling 2 or Hy4-Flash.
+Gemma 4, Inkling 2 and Hy4-Flash pause. Mistral 5, Flint, Gemma 4 and Inkling 2 run on one device
+beside an elastic expert cache (`--expert-residency host` or `disk`, without a fixed
+`--expert-cache-mib`) on a device whose driver maps virtual memory (VMM). Hy4-Flash runs on one
+device with host or disk experts (`--expert-residency host` or `disk`, without a fixed
+`--expert-cache-mib`); its KV caches are fixed, and it needs no VMM. Flint accepts `--spec none`
+or context lookup (`--lookup-ngram`); Gemma 4 accepts its assistant (`--spec mtp`) or `--spec
+none`; Inkling 2 and Hy4-Flash accept `--spec none` or context lookup.
 
-A step of 512 tokens or more pauses while another request is generating; alone, only a step wider
-than the `min(--prefill-chunk, 2,048)` tokens whose workspace stays reserved for decoding pauses.
-Between two layers the scheduler admits a waiting request when the memory left beside the paused
-step can hold its first KV grant, advances the shortest waiting plain-text prompt (at most 8,192
-tokens left) by up to `min(--prefill-chunk, 2,048)` tokens, and runs the decode rounds the layers
-so far have earned; a prompt step that pauses therefore runs alone instead of in a shared prompt
+Startup refuses the option for the other families, for `--expert-residency device`, a fixed
+`--expert-cache-mib`, `--kv-page-budget`, sealed KV (`--kv-dtype sk4v4`, `sk4v2` or `sk2v2`),
+pipeline stages and `--tensor-parallel`. It also refuses dense Gemma 4 (31B), masked-block Gemma 4
+drafters, shared context on Flint, Gemma 4 and Inkling 2, the DSpine drafter on Flint, Inkling 2's
+drafters (DSpark, DSpine, DFlash2, EAGLE-3) and LoopCD, and DFly2 on Hy4-Flash. Flint, Gemma 4,
+Inkling 2 and Hy4-Flash also require `--max-concurrency` at least 2. Gemma 4, Flint, Inkling 2 and
+Hy4-Flash run prompt steps in single chunks while the option is on (Mistral 5 keeps its prompt
+spans), and Inkling 2 pauses between its main visits. Prompts carrying images or video do not pause
+on any family.
+
+A step of 512 tokens or more pauses while another request is generating. Alone, only Mistral 5
+pauses, when its step is wider than the tokens its memory keeps reserved. Between two layers the
+scheduler admits a waiting request when the memory left beside the paused step can hold its prompt
+KV, advances the shortest eligible active plain-text prompt (at most 8,192 tokens left) by up to
+the executor's between-step limit (at most 2,048 tokens), and runs the decode rounds the layers so
+far have earned; a prompt step that pauses therefore runs alone instead of in a shared prompt
 pass. Mistral 5 keeps its borrowed rows and workspace and sets them aside for the work between its
-layers, which uses the workspace kept reserved for decoding; Gemma 4 keeps its paused prompt rows in
-dedicated buffers and rebuilds its masks and staging after the intervening work. A paused step's
-input and position state are put back before its head. A step that takes an image, or that cannot borrow its memory,
-runs through without pausing, and pays the decode rounds it skipped later, one per loop
-iteration. With the option off nothing changes.
+layers, which uses the workspace kept reserved for decoding; Gemma 4, Flint, Inkling 2 and
+Hy4-Flash keep their paused prompt rows in dedicated buffers and restage their tokens and
+positions, rebuilding masks where needed, after each pause. A prompt step that cannot borrow its
+memory runs through without pausing and pays the decode rounds it skipped later, one per loop
+iteration. If a pause-time decode round is refused for lack of headroom, the step still pauses but
+owes that round and pays it later. Prompts carrying images or video run on the normal prefill
+schedule and do not owe decode rounds. With the option off nothing changes.
 
 On an RTX 3090 at 350 W (Linux, CUDA 13.4, GCC 16.2.1), Mistral 5 Nano 95B-A7B MXFP4 with host
 experts, `--max-concurrency 2 --max-context 524288`, the default MTP drafts, temperature 0: one

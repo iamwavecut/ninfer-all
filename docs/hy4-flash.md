@@ -319,13 +319,15 @@ whole time. STQ experts give the same bits with and without
 the share. GGUF experts take the vector kernels in these calls and the matrix kernels otherwise ([GGUF
 products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)), which round differently.
 
-With `--interleave-prompts`, a routed-expert Hy4-Flash on one device beside an elastic expert cache
+With `--interleave-prompts`, Hy4-Flash on one device with host or disk experts
 (`--expert-residency host` or `disk`, without `--expert-cache-mib`) pauses its prompt steps between
-blocks so other requests can run there. It needs `--max-concurrency` at least 2 and supports `--spec
-none` or context lookup (`--lookup-ngram N`); the DFly2 drafter, `--kv-page-budget`, device experts,
-and multi-device runs are refused at startup. Prompt spans stay off while the option is on, and image
-prompts do not pause. Use `--spec none` (or `--spec none --lookup-ngram N`) explicitly: the automatic
-speculative choice on an artifact with DFly2 is refused.
+blocks so other requests can run there. Its KV caches are fixed, and it needs no VMM. It needs
+`--max-concurrency` at least 2 and supports `--spec none` or context lookup (`--lookup-ngram N`);
+the DFly2 drafter, `--kv-page-budget`, device experts, fixed expert caches and multi-device runs
+are refused at startup. Prompt spans stay off while the option is on, and image prompts do not
+pause. Use `--spec none` (or `--spec none --lookup-ngram N`) explicitly: with host experts and at
+most eight slots, automatic `--spec` on an artifact carrying DFly2 selects the DFly2 drafter, which
+is refused ([execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
 
 With `--tensor-parallel`, experts in host memory or files are divided too: each device serves a run of
 consecutive experts of every block from its own cache, over its own bus and with its own CPU threads

@@ -190,12 +190,12 @@ ninfer-serve models/flint-UD-Q4_K_XL-ninfer-v3.ninfer --model-id flint \
   --max-context 65536 --expert-residency host
 ```
 
-With `--interleave-prompts`, a routed-expert Flint on one device beside an elastic expert cache
+With `--interleave-prompts`, a Flint on one device beside an elastic expert cache
 (`--expert-residency host` or `disk`, without `--expert-cache-mib`) pauses its prompt steps between
 layers so other requests can run there. It needs `--max-concurrency` at least 2 and supports
 `--spec none` or context lookup (`--lookup-ngram`); the DSpine drafter, sealed KV, `--kv-page-budget`,
 device experts, shared context and multi-device runs are refused at startup. Prompt spans stay off
-while the option is on.
+while the option is on ([execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
 
 With its experts on the GPU the model needs 23.4 GiB of weights, 0.7 GiB of workspace and, per
 sequence, 28 KiB of F16 keys and values per token of context (its 14 full-attention blocks) beside

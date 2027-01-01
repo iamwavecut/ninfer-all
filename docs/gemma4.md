@@ -258,7 +258,8 @@ host/disk expert cache pauses its prompt steps between layers so the other reque
 It needs `--max-concurrency` at least 2 and supports `--spec mtp` or `--spec none`; dense Gemma 4
 (31B), masked-block drafters, `--expert-residency device`, fixed `--expert-cache-mib`,
 `--kv-page-budget`, shared context and multi-device runs are refused at startup. Prompt spans stay
-off while the option is on.
+off while the option is on, and prompts carrying images or video do not pause ([execution
+behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
 
 Past the native 262,144 positions `--rope-yarn` (or a fixed `--rope-yarn-factor F`, `1..4`) rotates
 the five full-attention blocks, the assistant's included, with YaRN at factor `--max-context` /
