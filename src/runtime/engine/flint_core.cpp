@@ -6,6 +6,7 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/host_memory.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"

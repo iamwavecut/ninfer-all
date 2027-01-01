@@ -3,6 +3,7 @@
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
+#include "core/host_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"

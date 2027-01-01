@@ -13,7 +13,8 @@ from build_telemetry import BuildProgress, cache_summary, sample
 
 def show_failure(log):
     """Show the first diagnostic even if other compiler tasks finish after the failure."""
-    diagnostic = re.compile(rb"\b(?:fatal|error)(?:\s+[\w#-]+)?\s*[:(]|CMake Error|\*\*\*(?:Failed|Exception)", re.I)
+    diagnostic = re.compile(rb"\b(?:fatal|error)(?:\s+[\w#-]+)?\s*[:(]|CMake Error|\*\*\*(?:Failed|Exception)"
+                            rb"|undefined (?:reference|symbol)|multiple definition", re.I)
     with log.open("rb") as stream:
         for line in stream:
             if diagnostic.search(line):

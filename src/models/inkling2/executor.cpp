@@ -14,6 +14,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/paged_kv_page.h"
 #include "core/host_kv_arena.h"
+#include "core/host_memory.h"
 #include "core/pinned_memory.h"
 #include "core/prompt_span.h"
 #include "core/qtype.h"
