@@ -20,6 +20,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
+#include "runtime/contract/context_length.h"
 #include "runtime/engine/diagnostics.h"
 #include "text/unicode.h"
 #include "text/bad_words.h"
@@ -496,9 +497,9 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
     throw std::logic_error("unknown Qwen3.5 processor error kind");
 }
 
-[[noreturn]] void throw_context_length_exceeded(std::uint32_t max_context) {
+[[noreturn]] void throw_context_length_exceeded(std::size_t tokens, std::uint32_t max_context) {
     throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                       "prepared prompt exceeds Engine max_context " + std::to_string(max_context));
+                       runtime::prompt_too_long(tokens, max_context));
 }
 
 std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages) {
@@ -2071,7 +2072,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
         fi::check_preparation_control(control, "tokenization");
         if (encoded.input_ids.size() > prompt_context) {
-            throw_context_length_exceeded(impl_->max_context);
+            try {
+                fi::throw_prompt_too_long(*impl_->tokenizer, rendered, fi::kQwenMediaPads,
+                                          prompt_context, impl_->max_context);
+            } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         }
         result.token_ids                   = std::move(encoded.input_ids);
         result.prepare.sampled_tokens      = encoded.sampled_tokens;
@@ -2258,7 +2262,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
                                         const std::optional<std::vector<LoraScale>>& lora) const {
     const auto start = Clock::now();
     if (token_ids.size() > impl_->max_context) {
-        throw_context_length_exceeded(impl_->max_context);
+        throw_context_length_exceeded(token_ids.size(), impl_->max_context);
     }
     (void)checked_token_count(token_ids.size());
     for (const TokenId token : token_ids) {
@@ -2306,7 +2310,7 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     const std::size_t previous = prompt.data_->token_ids.size();
     if (previous > impl_->max_context || tokens.size() > impl_->max_context - previous) {
-        throw_context_length_exceeded(impl_->max_context);
+        throw_context_length_exceeded(previous + tokens.size(), impl_->max_context);
     }
     for (const TokenId token : tokens) {
         if (!impl_->tokenizer->is_valid_token(token)) {
@@ -2351,7 +2355,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     const PreparedPromptData& source = *prompt.data_;
     const std::size_t previous       = source.token_ids.size();
     if (previous > impl_->max_context || generated.size() > impl_->max_context - previous) {
-        throw_context_length_exceeded(impl_->max_context);
+        throw_context_length_exceeded(previous + generated.size(), impl_->max_context);
     }
     for (const TokenId token : generated) {
         if (!impl_->tokenizer->is_valid_token(token)) {

@@ -86,6 +86,12 @@ output, `required` tool choice over several callable tools, `web_search_options`
 Hosted entries in `tools` (`web_search`, `mcp` and the like) are dropped, and the request runs without them.
 Each capability rejection identifies the affected field and the guarantee NInfer cannot provide.
 
+A prompt that does not fit `--max-context` is refused in every API with HTTP 400
+`context_length_exceeded` (`invalid_request_error` in Messages) and a message with its length, in
+the words by which agents know that they have to compact a conversation: `prompt is too long: 140250
+tokens > 131072 maximum (this server's maximum context length is 131072 tokens)`. A prompt of more
+than four contexts is counted up to there and has "at least" so many tokens.
+
 Semantically neutral fields do not make an otherwise executable request fail. All-zero
 `logit_bias`, `logprobs:false`, `verbosity:"medium"`, empty legacy tool controls,
 text-only `audio` configuration, and `prediction` are accepted without changing Engine execution.

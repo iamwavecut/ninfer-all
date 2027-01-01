@@ -3,6 +3,7 @@
 #include "media/decode/decode.h"
 #include "models/qwen3_5/frontend/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "runtime/contract/context_length.h"
 
 #include <algorithm>
 #include <array>
@@ -2463,6 +2464,16 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
     (void)media_token_id(tokenizer_, kVideoPad);
 }
 
+void throw_prompt_too_long(const Tokenizer& tokenizer, const RenderedChat& rendered,
+                           MediaPads pads, std::size_t room, std::size_t max_context) {
+    const std::size_t most = runtime::kCountedContexts * max_context;
+    const std::size_t tokens =
+        encode_rendered_chat(tokenizer, rendered, most + 1U, pads).input_ids.size();
+    throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
+                         runtime::prompt_too_long(std::min(tokens, most) + (max_context - room),
+                                                  max_context, tokens > most));
+}
+
 std::size_t count_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                                 std::size_t maximum_prompt_tokens, MediaPads pads,
                                 SampledRuns* sampled) {
@@ -2567,9 +2578,15 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             std::chrono::duration<double>(Clock::now() - preliminary_started).count();
         check_preparation_control(control, "tokenization");
         if (preliminary_tokens > maximum_prompt_tokens) {
+            // The text alone; its media are not prepared for a prompt that is refused.
+            const std::size_t most = runtime::kCountedContexts * maximum_prompt_tokens;
+            const std::size_t tokens =
+                tokenizer_
+                    .encode_with_boundaries(rendered.text, {}, EncodeOptions{.max_tokens = most},
+                                            rendered.literal_spans)
+                    .input_ids.size();
             throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
-                                 "prepared prompt exceeds Engine max_context " +
-                                     std::to_string(maximum_prompt_tokens));
+                                 runtime::prompt_too_long(tokens, maximum_prompt_tokens, true));
         }
     }
     MediaPreparationPermit request_permit =
@@ -2740,9 +2757,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         std::chrono::duration<double>(Clock::now() - tokenize_started).count();
     check_preparation_control(control, "tokenization");
     if (encoded.input_ids.size() > maximum_prompt_tokens) {
-        throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
-                             "prepared prompt exceeds Engine max_context " +
-                                 std::to_string(maximum_prompt_tokens));
+        throw_prompt_too_long(tokenizer_, rendered, media_pads(options_), maximum_prompt_tokens,
+                              maximum_prompt_tokens);
     }
     output.starts_in_reasoning         = rendered.starts_in_reasoning;
     output.model_opens_reasoning       = rendered.model_opens_reasoning;
