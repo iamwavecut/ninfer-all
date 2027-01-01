@@ -18,6 +18,7 @@
 
 #include "grammar_impl.h"
 #include "support/compact_2d_array.h"
+#include "support/shared_rows.h"
 #include "support/utils.h"
 #include "xgrammar/grammar.h"
 
@@ -336,13 +337,13 @@ class EarleyParser {
    * \brief rule_id_to_completable_states[i][j] is the i pos j rule_id states. Earley
    * parser needs it to complete.
    */
-  Compact2DArray<std::pair<int32_t, ParserState>> rule_id_to_completable_states_;
+  SharedRows<std::pair<int32_t, ParserState>> rule_id_to_completable_states_;
 
   /*!
    * \brief The states history. state_stack[i] is a vector storing the states after accepting the
    * input[i-1].
    */
-  Compact2DArray<ParserState> scanable_state_history_;
+  SharedRows<ParserState> scanable_state_history_;
 
   /*!
    * \brief A temporary vector only used in Advance, used to add states in the
@@ -473,7 +474,7 @@ class EarleyParser {
    * when input position i was created. Kept aligned with scanable_state_history_ row-by-row
    * whenever capture_tracking_ is true, so PopLastStates rolls back events automatically.
    */
-  Compact2DArray<CaptureEvent> capture_event_history_;
+  SharedRows<CaptureEvent> capture_event_history_;
 
   /*! \brief Returns true if the rule exists and has a capture name. */
   bool RuleHasCapture(int32_t rule_id) const {

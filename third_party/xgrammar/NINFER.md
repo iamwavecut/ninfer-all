@@ -103,3 +103,10 @@ Eviction (`cpp/support/container.h`, upstream [#1003](https://github.com/mlc-ai/
 of token masks evicts through it, so a server that met many distinct schemas kept every evicted mask:
 with a 64 MiB cache, 400 schemas of six patterned strings left 241 MiB in use and growing, now
 95 MiB. Regression: tests/text/test_structured_output.cpp.
+
+Shared history (`cpp/support/shared_rows.h`): the parser's rows of states, one a byte of the answer,
+lie in blocks of 256 that a matcher and its forks share, instead of vectors that every fork copies
+whole. The masks beside N drafts take N + 1 forks. Gemma 4's vocabulary, an Apple M-series CPU, one
+round's masks beside 15 drafts: 2.37 ms after an answer of 30 KB and 7.0 ms after 90 KB before, 0.55
+and 0.81 ms now, the same masks. Regression: tests/text/test_structured_output.cpp compares the
+masks beside drafts with the answer's own across the blocks' ends.

@@ -392,6 +392,45 @@ void test_evicted_values() {
     require(value.use_count() == 3, "a reused slot lost its value");
 }
 
+// A matcher keeps its history in blocks that its forks share: the masks beside drafts, which come
+// from forks, are those of an answer that took the same tokens, wherever a block begins or ends.
+void test_long_answers(StructuredCompiler& compiler) {
+    const std::string schema =
+        R"({"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},)"
+        R"("count":{"type":"integer"}},"required":["name","count"],"additionalProperties":false}})";
+    std::string answer = "[";
+    while (answer.size() < 1700) {
+        answer += answer.size() == 1 ? "" : ", ";
+        answer += R"({"name": "pump )" + std::to_string(answer.size()) + R"(", "count": 12})";
+    }
+    answer += "]";
+    constexpr int kVocab = 257, kWords = (kVocab + 31) / 32, kDrafts = 15;
+    const auto state = compiler.compile({StructuredOutputKind::JsonSchema, schema});
+    std::vector<std::vector<std::uint32_t>> expected;
+    for (const unsigned char byte : answer) {
+        expected.emplace_back(kWords);
+        state->fill_masks(expected.back(), {});
+        const TokenId token = byte;
+        state->accept({&token, 1});
+    }
+    const auto again = compiler.compile({StructuredOutputKind::JsonSchema, schema});
+    constexpr int kStep = 5;
+    for (std::size_t at = 0; at + kDrafts < answer.size(); at += kStep) {
+        std::vector<TokenId> drafts;
+        for (int i = 0; i < kDrafts; ++i) {
+            drafts.push_back(static_cast<unsigned char>(answer[at + i]));
+        }
+        std::vector<std::uint32_t> masks((kDrafts + 1) * kWords);
+        again->fork()->fill_masks(masks, drafts);
+        for (int column = 0; column <= kDrafts; ++column) {
+            require(std::equal(expected[at + column].begin(), expected[at + column].end(),
+                               masks.begin() + column * kWords),
+                    "a mask beside drafts differs from the answer's own");
+        }
+        again->accept({drafts.data(), kStep});
+    }
+}
+
 int main() {
     try {
         test_evicted_values();
@@ -403,6 +442,7 @@ int main() {
         test_string_formats(compiler);
         test_repeated_groups(compiler);
         test_deep_schemas(compiler);
+        test_long_answers(compiler);
         const auto schema =
             R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["a","b"],"additionalProperties":false})";
         auto state          = compiler.compile({StructuredOutputKind::JsonSchema, schema});
