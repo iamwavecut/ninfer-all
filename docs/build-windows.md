@@ -209,8 +209,10 @@ DXGI (or WSL2 `/dev/dxg`) reports dedicated VRAM usage above the WDDM local budg
 The [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)
 uses this budget when it grows, and the other families' host and disk experts size their layer
 banks and automatic expert caches (and grow an elastic cache) in no more of it than the budget
-less the process's use leaves, on each GPU of expert parallelism. An overrun puts allocations at
-risk of eviction. A request for device memory that follows GPU work can wait for seconds under
+less the process's use leaves, on each GPU of expert parallelism. The automatic shares of several
+GPUs and the place of the Flash-Next family's sequence snapshots (the GPU or pinned host memory)
+count the free memory of each GPU the same way. An overrun puts allocations at risk of eviction. A
+request for device memory that follows GPU work can wait for seconds under
 WDDM, so an elastic expert cache, the KV cache, the prompt workspace and the buffers of long prompts
 pass memory to each other in pieces of 2 MiB inside the process, without the driver. The memory
 for a kernel's code waits the same way, so the Qwen3.5 family loads the kernels of its projections
