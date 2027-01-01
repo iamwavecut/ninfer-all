@@ -40,6 +40,7 @@
 #include "ops/common/device_limits.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/unbiased_codes.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/q5/q5_rowsplit_storage.cuh"
 
@@ -78,15 +79,14 @@ struct Q5RowSplitSimtSchedule {
         const std::uint32_t hc = reinterpret_cast<const std::uint8_t*>(s_hi)[c * 32 + lane] ^ 0xffu;
         const float scale      = __half2float(
             __ushort_as_half(reinterpret_cast<const std::uint16_t*>(s_sc)[c * 4 + (lane >> 3)]));
-        const __half2 bias = __half2half2(__ushort_as_half(0x6410)); // 1040.0
+        const CodeBias bias(16);
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
             std::uint32_t bits = ((word >> (4 * p)) & 0x000f000fu) | 0x64006400u;
             bits |= (((hc >> p) & 1u) << 4) | (((hc >> (p + 4)) & 1u) << 20);
-            const __half2 h = __hsub2(half2_from_bits(bits), bias);
-            const float2 f  = __half22float2(h);
-            w[p]            = f.x * scale;
-            w[p + 4]        = f.y * scale;
+            const float2 f = bias.remove(bits);
+            w[p]           = f.x * scale;
+            w[p + 4]       = f.y * scale;
         }
     }
 };
@@ -215,16 +215,15 @@ __launch_bounds__(64, (kQ5Split2BlocksPerSm<kTt, kStride>)) __global__
             const std::uint32_t word = *reinterpret_cast<const std::uint32_t*>(code_phase);
             const std::uint32_t hc   = static_cast<std::uint32_t>(*high_phase) ^ 0xffu;
             const float scale        = __half2float(__ushort_as_half(scale_bits));
-            const __half2 bias       = __half2half2(__ushort_as_half(0x6410)); // 1040.0
+            const CodeBias bias(16);
             float w[8];
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 std::uint32_t bits = ((word >> (4 * p)) & 0x000f000fu) | 0x64006400u;
                 bits |= (((hc >> p) & 1u) << 4) | (((hc >> (p + 4)) & 1u) << 20);
-                const __half2 h = __hsub2(half2_from_bits(bits), bias);
-                const float2 f  = __half22float2(h);
-                w[p]            = f.x * scale;
-                w[p + 4]        = f.y * scale;
+                const float2 f = bias.remove(bits);
+                w[p]           = f.x * scale;
+                w[p + 4]       = f.y * scale;
             }
 
             const std::int64_t xoff = static_cast<std::int64_t>(s) * 1024 + chunk * 256 + lane * 8;
@@ -345,16 +344,15 @@ q5_rowsplit_gemm_simt_split4_kernel(
         const std::uint32_t word = *reinterpret_cast<const std::uint32_t*>(code_phase);
         const std::uint32_t hc   = static_cast<std::uint32_t>(*high_phase) ^ 0xffu;
         const float scale        = __half2float(__ushort_as_half(scale_bits));
-        const __half2 bias       = __half2half2(__ushort_as_half(0x6410)); // 1040.0
+        const CodeBias bias(16);
         float w[8];
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
             std::uint32_t bits = ((word >> (4 * p)) & 0x000f000fu) | 0x64006400u;
             bits |= (((hc >> p) & 1u) << 4) | (((hc >> (p + 4)) & 1u) << 20);
-            const __half2 h = __hsub2(half2_from_bits(bits), bias);
-            const float2 f  = __half22float2(h);
-            w[p]            = f.x * scale;
-            w[p + 4]        = f.y * scale;
+            const float2 f = bias.remove(bits);
+            w[p]           = f.x * scale;
+            w[p + 4]       = f.y * scale;
         }
 
         const std::int64_t xoff = static_cast<std::int64_t>(s) * 1024 + chunk * 256 + lane * 8;
@@ -433,7 +431,7 @@ q5_split_load_rows(const std::uint8_t* __restrict__ codes, const std::uint8_t* _
                    const std::uint8_t* __restrict__ scales, int row0, int rows_here, int kg_padded,
                    int slab, int chunk, int lane, float (&w)[kRows][8]) {
     const int group_in_slab = chunk * 4 + (lane >> 3);
-    const __half2 bias      = __half2half2(__ushort_as_half(0x6410)); // 1040.0
+    const CodeBias bias(16);
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
         const std::int64_t row = row0 + (r < rows_here ? r : 0);
@@ -457,10 +455,9 @@ q5_split_load_rows(const std::uint8_t* __restrict__ codes, const std::uint8_t* _
         for (int p = 0; p < 4; ++p) {
             std::uint32_t bits = ((word >> (4 * p)) & 0x000f000fu) | 0x64006400u;
             bits |= (((hc >> p) & 1u) << 4) | (((hc >> (p + 4)) & 1u) << 20);
-            const __half2 h = __hsub2(half2_from_bits(bits), bias);
-            const float2 f  = __half22float2(h);
-            w[r][p]         = f.x * scale;
-            w[r][p + 4]     = f.y * scale;
+            const float2 f = bias.remove(bits);
+            w[r][p]        = f.x * scale;
+            w[r][p + 4]    = f.y * scale;
         }
     }
 }

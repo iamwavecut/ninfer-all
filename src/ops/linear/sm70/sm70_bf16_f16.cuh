@@ -1,8 +1,8 @@
 #pragma once
 
-// BF16 to FP16 on sm_70, whose tensor cores multiply FP16 operands only: the saturating conversion
-// and what saturation takes from a value beyond FP16 (sm70_gemm.h describes how the wide products
-// add it back; the Volta attention kernels do the same per tile).
+// BF16 to FP16 on sm_70, whose tensor cores multiply FP16 operands only: the saturating conversion,
+// scaled weight codes, and what saturation takes from a value beyond FP16 (sm70_gemm.h describes
+// how the wide products add it back; the Volta attention kernels do the same per tile).
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -18,6 +18,15 @@ __device__ __forceinline__ unsigned bf16x2_to_f16x2(unsigned word) {
     const float hi  = fminf(fmaxf(__uint_as_float(word & 0xffff0000u), -65504.0f), 65504.0f);
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
+}
+
+// The values of two FP16 integers (decoded weight codes) times a group's binary16 scale: one
+// correctly rounded FP16 product each, saturated to +-65504.
+__device__ __forceinline__ unsigned scaled_f16_codes(unsigned codes, __half2 scale) {
+    const __half2 product = __hmul2(*reinterpret_cast<const __half2*>(&codes), scale);
+    const unsigned bits   = *reinterpret_cast<const unsigned*>(&product);
+    // An overflow is an infinity (0x7c00); one less is the largest finite value.
+    return bits - ((((bits & 0x7fff7fffu) + 0x04000400u) & 0x80008000u) >> 15);
 }
 
 // Whether either BF16 half of `word` has a magnitude of 2^16 or more (infinities and NaNs too),

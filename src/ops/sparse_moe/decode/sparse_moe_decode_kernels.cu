@@ -1121,20 +1121,22 @@ int small_l2_major() {
 // Launches D3, or D4 with `DownRows` rows a block, with the blocks in the faster order, by rows or
 // by tokens. Both orders of each kernel in one build, calls of 2 to 44 tokens:
 //   - D3 by tokens took 7% to 31% off a call on an RTX 3060 and an RTX 3090, 8% to 33% on an
-//     RTX 2080 Ti and 3% to 28% on a Tesla V100. On a Tesla P40 it took 10% to 40% off Q8 and
-//     added 1% to 2% to Q4.
+//     RTX 2080 Ti, 4% to 27% on a Tesla V100 and 5% to 34% on a Tesla P40.
 //   - D4 by tokens took up to 12% off on the RTX 3060 and 3090 (at worst 2.5% more, Q5 on the
 //     3090). On the older cards it took up to 16% off Q6 and Q8 in blocks of four rows, and added
-//     up to 16% in smaller blocks and up to 10% to Q5.
+//     up to 16% in smaller blocks. Q5 in blocks of two and four rows took 4% to 7% less on the
+//     P40 and up to 10% more on the other two.
 // With 72 and 96 MiB of L2 (RTX 4090 and 5090) calls of up to 8 tokens were mostly slower by
 // tokens, as were NVFP4 rows and experts of half the width on every card.
 template <class Codec, int Intermediate, int DownRows, class Launch>
 void with_block_order(Launch&& launch) {
     if constexpr (!kNvfp4Codec<Codec> && Intermediate == kIntermediate) {
-        constexpr int kFirstMajor =
-            DownRows == 0 ? (std::is_same_v<Codec, Q8Codec> ? 6 : 7)
-                          : (DownRows == 4 && !std::is_same_v<Codec, Q5Codec> ? 6 : 8);
-        if (small_l2_major() >= kFirstMajor) { return launch(std::true_type{}); }
+        constexpr bool kQ5        = std::is_same_v<Codec, Q5Codec>;
+        constexpr int kFirstMajor = DownRows == 0 || (DownRows == 4 && !kQ5) ? 6 : 8;
+        const int major           = small_l2_major();
+        if (major >= kFirstMajor || (kQ5 && DownRows > 1 && major == 6)) {
+            return launch(std::true_type{});
+        }
     }
     launch(std::false_type{});
 }

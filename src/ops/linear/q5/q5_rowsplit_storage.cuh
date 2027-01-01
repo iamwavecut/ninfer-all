@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/math.cuh"
+#include "ops/common/unbiased_codes.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -60,15 +61,14 @@ struct Q5SimtDecodeAtom {
                                                         float (&weights)[8]) {
         const std::uint32_t high = static_cast<std::uint32_t>(high_bits) ^ 0xffu;
         const float scale        = __half2float(__ushort_as_half(scale_bits));
-        const __half2 bias       = __half2half2(__ushort_as_half(0x6410)); // 1040.0
+        const CodeBias bias(16);
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
             std::uint32_t bits = ((packed >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
             bits |= (((high >> pair) & 1u) << 4) | (((high >> (pair + 4)) & 1u) << 20);
-            const __half2 decoded = __hsub2(half2_from_bits(bits), bias);
-            const float2 values   = __half22float2(decoded);
-            weights[pair]         = values.x * scale;
-            weights[pair + 4]     = values.y * scale;
+            const float2 values = bias.remove(bits);
+            weights[pair]       = values.x * scale;
+            weights[pair + 4]   = values.y * scale;
         }
     }
 };
@@ -104,6 +104,29 @@ struct Q5MmaDecodeAtom {
         }
     }
 #endif
+
+    // The unscaled codes as FP16 pairs, for the FP16 tensor cores of Turing and Volta: the code in
+    // the mantissa of FP16 1024.0 less 1040, formed by native FP16 arithmetic.
+    static __device__ __forceinline__ void decode_eight_f16(unsigned word, unsigned high,
+                                                            unsigned (&out)[4]) {
+        const unsigned kMagic = 0x64006400u; // fp16 1024.0 in both halves
+        const unsigned kBias  = 0x64106410u; // fp16 1040.0 in both halves
+        const unsigned lo     = word & 0x0f0f0f0fu;
+        const unsigned hi     = (word >> 4) & 0x0f0f0f0fu;
+        unsigned even         = __byte_perm(lo, hi, 0x5140);
+        unsigned odd          = __byte_perm(lo, hi, 0x7362);
+        const unsigned inv    = ~high;
+        even |= (((inv & 0xfu) * 0x00204081u) & 0x01010101u) << 4;
+        odd |= ((((inv >> 4) & 0xfu) * 0x00204081u) & 0x01010101u) << 4;
+        const unsigned biased[4] = {
+            __byte_perm(even, kMagic, 0x7150), __byte_perm(even, kMagic, 0x7372),
+            __byte_perm(odd, kMagic, 0x7150), __byte_perm(odd, kMagic, 0x7372)};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const __half2 value = __hsub2(half2_from_bits(biased[j]), half2_from_bits(kBias));
+            out[j]              = *reinterpret_cast<const unsigned*>(&value);
+        }
+    }
 
     // Four packed bytes plus its high-bit byte -> four bf16 pairs, in weight order; out[i] holds
     // the pair decode_pair produces at lane = 4 * chunk + i.

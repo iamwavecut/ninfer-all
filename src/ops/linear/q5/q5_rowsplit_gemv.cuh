@@ -28,6 +28,7 @@
 #include "ops/common/math.cuh" // bf16x2_bits_to_float2, for the widened consume loop
 #include "ops/common/math.h"
 #include "ops/common/memory.cuh"
+#include "ops/common/unbiased_codes.cuh"
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
@@ -141,13 +142,13 @@ __device__ __forceinline__ float q5_gemv_consume_tile(const __nv_bfloat162* __re
         // Weight ordering is unchanged: bit-pair `pair` carries weights `pair` and `pair + 4`,
         // which under this file's convention are the same k as before.
         const std::uint32_t high_inv = high ^ 0xffu;
-        const __half2 bias           = __half2half2(__ushort_as_half(0x6410)); // 1040.0
-        float group_acc              = 0.0f;
+        const CodeBias bias(16);
+        float group_acc = 0.0f;
 #pragma unroll
         for (int pair = 0; pair < kWeightsPerLane / 2; ++pair) {
             std::uint32_t bits = ((word >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
             bits |= (((high_inv >> pair) & 1u) << 4) | (((high_inv >> (pair + 4)) & 1u) << 20);
-            const float2 q = __half22float2(__hsub2(half2_from_bits(bits), bias));
+            const float2 q = bias.remove(bits);
             group_acc      = fmaf(q.x, xs[pair], group_acc);
             group_acc      = fmaf(q.y, xs[pair + 4], group_acc);
         }

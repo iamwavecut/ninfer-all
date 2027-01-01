@@ -167,6 +167,9 @@ allocate_sparse_moe_prefill_workspace(Arena& arena, std::int32_t capacity_tokens
 // card.
 [[nodiscard]] std::int32_t sparse_moe_prefill_builtin_min_tokens(QType routed_gate_up,
                                                                  QType routed_down) noexcept;
+// The token count from which the current card takes 64-column tiles for Q4 gate and up with Q5 or Q6
+// down, where its profile names no width.
+[[nodiscard]] std::int32_t sparse_moe_prefill_wide_min() noexcept;
 [[nodiscard]] SparseMoeCandidate sparse_moe_prefill_tile_candidate(
     std::int32_t slice_tokens, QType gate, QType down, SparseMoeCandidate requested);
 [[nodiscard]] std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens, bool nvfp4, int top = 8);

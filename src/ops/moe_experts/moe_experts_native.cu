@@ -8,6 +8,7 @@
 #include "ops/common/e4m3_pair.cuh"
 #include "ops/common/fp8_device.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/sm75_f16_mma.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 
 #include <cuda_bf16.h>

@@ -17,6 +17,7 @@
 #include "core/weight.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/unbiased_codes.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/q6/q6_launch.h"
 #include "ops/linear/q6/q6_rowsplit_storage.cuh"
@@ -68,7 +69,7 @@ consume_tile(const __nv_bfloat16* __restrict__ x, int k, const uint4* s_code, co
     const auto* scale16           = reinterpret_cast<const std::uint16_t*>(s_scale);
     const int sub                 = lane / kLanesPerGroup;
     const int pos                 = lane % kLanesPerGroup;
-    const __half2 bias            = __half2half2(__ushort_as_half(0x6420)); // 1056.0
+    const CodeBias bias(32);
 #pragma unroll
     for (int step = 0; step < kGroupsPerTile / kGroupsPerStep; ++step) {
         const int tg             = step * kGroupsPerStep + sub;
@@ -83,7 +84,7 @@ consume_tile(const __nv_bfloat16* __restrict__ x, int k, const uint4* s_code, co
         for (int pair = 0; pair < 4; ++pair) {
             std::uint32_t bits = ((word >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
             bits |= (((high >> (2 * pair)) & 3u) << 4) | (((high >> (2 * pair + 8)) & 3u) << 20);
-            const float2 values = __half22float2(__hsub2(half2_from_bits(bits), bias));
+            const float2 values = bias.remove(bits);
             q[pair]             = values.x;
             q[pair + 4]         = values.y;
         }

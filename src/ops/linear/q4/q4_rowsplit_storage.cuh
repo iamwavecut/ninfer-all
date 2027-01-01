@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/math.cuh"
+#include "ops/common/unbiased_codes.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -20,12 +21,11 @@ struct Q4SimtDecodeAtom {
     decode_eight(std::uint32_t packed, std::uint16_t scale_bits, float (&weights)[8]) {
         const std::uint32_t word = packed ^ 0x88888888u;
         const float scale        = __half2float(__ushort_as_half(scale_bits));
-        const __half2 bias       = __half2half2(__ushort_as_half(0x6408)); // 1032.0
+        const CodeBias bias(8);
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
             const std::uint32_t bits = ((word >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
-            const __half2 decoded    = __hsub2(half2_from_bits(bits), bias);
-            const float2 values      = __half22float2(decoded);
+            const float2 values      = bias.remove(bits);
             weights[pair]            = values.x * scale;
             weights[pair + 4]        = values.y * scale;
         }
@@ -67,9 +67,8 @@ struct Q4MmaDecodeAtom {
         }
     }
 
-#if defined(NINFER_SM75_FORMS)
-    // decode_eight as FP16 pairs, for Turing's FP16 MMA: 1024 + (n ^ 8) less 1032, the same
-    // integers, formed by native FP16 arithmetic where BF16 arithmetic has none on Turing.
+    // decode_eight as FP16 pairs, for the FP16 tensor cores of Turing and Volta: 1024 + (n ^ 8)
+    // less 1032, the same integers, formed by native FP16 arithmetic.
     static __device__ __forceinline__ void decode_eight_f16(unsigned word, unsigned (&out)[4]) {
         const unsigned kBias  = 0x64086408u; // fp16 1032.0 in both halves
         const unsigned kMagic = 0x64006400u; // fp16 1024.0 in both halves
@@ -81,14 +80,13 @@ struct Q4MmaDecodeAtom {
         const unsigned biased[4] = {
             __byte_perm(even, kMagic, 0x7150), __byte_perm(even, kMagic, 0x7372),
             __byte_perm(odd, kMagic, 0x7150), __byte_perm(odd, kMagic, 0x7372)};
-#    pragma unroll
+#pragma unroll
         for (int i = 0; i < 4; ++i) {
             const __half2 value =
                 __hsub2(half2_from_bits(biased[i]), half2_from_bits(kBias));
             out[i] = *reinterpret_cast<const unsigned*>(&value);
         }
     }
-#endif
 
     static __device__ __forceinline__ __nv_bfloat162 decode_pair(const std::uint8_t* codes,
                                                                  const std::uint8_t* scale_ptr,

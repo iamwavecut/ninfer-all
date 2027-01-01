@@ -8,10 +8,15 @@
 // non-finite values. E4M3 m16n8k32 is the FP8 form of the same shape: it runs only where the
 // instruction exists (Ada sm_89 and Blackwell, which mma.cuh reaches through its block-scale form)
 // and is skipped elsewhere; its operands are finite-only, since e4m3fn has no infinity and its
-// top two encodings are NaN.
+// top two encodings are NaN. The FP16 forms of ops/common/sm75_f16_mma.cuh (FP16 rows by a BF16
+// column, and integer codes times a binary16 scale) run wherever m16n8k8 exists, from Turing on.
 #include "largest_error.h"
 #include "ops/common/mma.cuh"
 #include "ops/common/mma_u8s8.cuh"
+#include "ops/common/sm75_f16_mma.cuh"
+#include "ops/linear/q4/q4_rowsplit_storage.cuh"
+#include "ops/linear/q5/q5_rowsplit_storage.cuh"
+#include "ops/linear/q6/q6_rowsplit_storage.cuh"
 #include "ops/op_tester.h"
 
 #include <cuda_bf16.h>
@@ -116,7 +121,8 @@ __device__ int frag_c_index(int lane, int i) {
     return (g + 8 * (i >> 1)) * kN + 2 * t + (i & 1);
 }
 
-enum class Kind { bf16, f16, f16_f16acc, tf32, s8, u8s8, e4m3 };
+// f16_bf16: FP16 A and BF16 B, as mma_f16_rows_bf16_column multiplies them.
+enum class Kind { bf16, f16, f16_f16acc, f16_bf16, tf32, s8, u8s8, e4m3 };
 
 struct Tiles {
     std::vector<std::uint16_t> a16, b16t;  // 16-bit operands, A [16][16], B^T [8][16]
@@ -138,7 +144,8 @@ __global__ void run(Kind kind, int tiles, const std::uint16_t* a16, const std::u
     float* out     = c_out + tile * kM * kN;
     float d[4];
     for (int i = 0; i < 4; ++i) { d[i] = c[frag_c_index(lane, i)]; }
-    if (kind == Kind::bf16 || kind == Kind::f16 || kind == Kind::f16_f16acc) {
+    if (kind == Kind::bf16 || kind == Kind::f16 || kind == Kind::f16_f16acc ||
+        kind == Kind::f16_bf16) {
         const std::uint16_t* a = a16 + tile * 16 * 16;
         const std::uint16_t* b = b16t + tile * 8 * 16;
         const unsigned a0 = frag_a_k16(a, lane, 0), a1 = frag_a_k16(a, lane, 1);
@@ -148,6 +155,12 @@ __global__ void run(Kind kind, int tiles, const std::uint16_t* a16, const std::u
             ninfer::ops::mma_bf16(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
         } else if (kind == Kind::f16) {
             ninfer::ops::mma_f16(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
+        } else if (kind == Kind::f16_bf16) {
+#if defined(NINFER_SM75_FORMS)
+            const unsigned rows[1][4] = {{a0, a1, a2, a3}};
+            ninfer::ops::mma_f16_rows_bf16_column(rows, b0, b1,
+                                                  [&](int) -> float (&)[4] { return d; });
+#endif
         } else {
             const __half2 lo = __floats2half2_rn(d[0], d[1]), hi = __floats2half2_rn(d[2], d[3]);
             unsigned h0 = *reinterpret_cast<const unsigned*>(&lo);
@@ -195,6 +208,33 @@ __global__ void run(Kind kind, int tiles, const std::uint16_t* a16, const std::u
         return;
     }
     for (int i = 0; i < 4; ++i) { out[frag_c_index(lane, i)] = d[i]; }
+}
+
+// Every scale of `scales` times the codes of one 32-bit word, for each format's FP16 decoder and the
+// biased FP16 form of an INT8 code: [scale][format][8] products.
+constexpr int kCodeFormats = 3;
+
+__global__ void scaled_codes(int count, const std::uint16_t* scales, unsigned word, unsigned high,
+                             std::uint16_t* out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+#if defined(NINFER_SM75_FORMS)
+    namespace detail        = ninfer::ops::detail;
+    const __half2 scale     = __half2half2(__ushort_as_half(scales[i]));
+    unsigned codes[3][4]    = {};
+    detail::Q4MmaDecodeAtom::decode_eight_f16(word, codes[0]);
+    detail::Q5MmaDecodeAtom::decode_eight_f16(word, high & 0xffu, codes[1]);
+    detail::Q6MmaDecodeAtom::decode_eight_f16(word, high & 0xffffu, codes[2]);
+    for (int format = 0; format < kCodeFormats; ++format) {
+        for (int pair = 0; pair < 4; ++pair) {
+            const unsigned product =
+                ninfer::ops::detail::sm70::scaled_f16_codes(codes[format][pair], scale);
+            std::uint16_t* to      = out + (std::int64_t(i) * kCodeFormats + format) * 8 + 2 * pair;
+            to[0]                  = std::uint16_t(product & 0xffffu);
+            to[1]                  = std::uint16_t(product >> 16);
+        }
+    }
+#endif
 }
 
 // ---- Host values -------------------------------------------------------------------------------
@@ -252,8 +292,13 @@ double reference(const Tiles& t, Kind kind, int tile, int row, int col, double& 
         for (int k = 0; k < 16; ++k) {
             const std::uint16_t x = t.a16[(tile * 16 + row) * 16 + k];
             const std::uint16_t y = t.b16t[(tile * 8 + col) * 16 + k];
-            const double p = kind == Kind::bf16 ? double(bf16_value(x)) * double(bf16_value(y))
-                                                : double(f16_value(x)) * double(f16_value(y));
+            // f16_bf16 takes a BF16 value below 2^16 as its FP16 rounding and keeps a larger one.
+            const float yb = bf16_value(y);
+            const double p = kind == Kind::bf16 ? double(bf16_value(x)) * double(yb)
+                             : kind != Kind::f16_bf16 ? double(f16_value(x)) * double(f16_value(y))
+                             : std::fabs(yb) < 65536.0F
+                                 ? double(f16_value(x)) * double(f16_value(f16_bits(yb)))
+                                 : double(f16_value(x)) * double(yb);
             sum += p;
             magnitude += std::fabs(p);
         }
@@ -505,6 +550,22 @@ std::vector<Case> cases() {
             t.c[s * kM * kN + i] = f16_value(f16_bits(t.c[s * kM * kN + i]));
         }
     });
+    // FP16 rows by a BF16 column: ordinary values; the whole range below 2^16, with the values that
+    // round to FP16 subnormals and to zero; and one value of 2^16 or more, whose column takes FP32.
+    const auto fill_mixed = [](Rng& rng, Tiles& t, std::size_t s, int low, int high) {
+        for (int i = 0; i < 16 * 16; ++i) { t.a16[s * 256 + i] = random_f16(rng); }
+        for (int i = 0; i < 8 * 16; ++i) { t.b16t[s * 128 + i] = random_bf16(rng, low, high); }
+        fill_c(rng, t, s, 1.0F);
+    };
+    add("f16 rows, bf16 column", Kind::f16_bf16,
+        [=](Rng& rng, int, Tiles& t, std::size_t s) { fill_mixed(rng, t, s, -6, 4); });
+    add("f16 rows, bf16 column below 2^16", Kind::f16_bf16,
+        [=](Rng& rng, int, Tiles& t, std::size_t s) { fill_mixed(rng, t, s, -40, 15); });
+    add("f16 rows, bf16 column past 2^16", Kind::f16_bf16,
+        [=](Rng& rng, int tile, Tiles& t, std::size_t s) {
+            fill_mixed(rng, t, s, -30, 8);
+            t.b16t[s * 128 + (tile * 37) % 128] = random_bf16(rng, 16, 40);
+        });
     // TF32: inside [-14, 15], at both edges, past them, one lane, zeros/subnormals, non-finite.
     add("tf32 normal range", Kind::tf32, [](Rng& rng, int, Tiles& t, std::size_t s) {
         fill32(t, s, rng, [](Rng& r, int) { return random_tf32(r, -8, 6); });
@@ -580,6 +641,63 @@ std::vector<Case> cases() {
         fill_c(rng, t, s, 4.0F);
     });
     return all;
+}
+
+// The FP16 decoders of Q4, Q5 and Q6 codes and their products with every finite binary16 scale: each
+// product is the exact one rounded to FP16 once, saturated to +-65504.
+int check_scaled_codes(std::mt19937& rng) {
+    std::vector<std::uint16_t> scales;
+    for (unsigned bits = 0; bits < 0x10000u; ++bits) {
+        if ((bits & 0x7c00u) != 0x7c00u) { scales.push_back(std::uint16_t(bits)); }
+    }
+    const int count                = int(scales.size());
+    std::uint16_t* device_scales   = nullptr;
+    std::uint16_t* device_products = nullptr;
+    std::vector<std::uint16_t> products(scales.size() * kCodeFormats * 8);
+    cuda_check(cudaMalloc(&device_scales, scales.size() * 2), "cudaMalloc scales");
+    cuda_check(cudaMalloc(&device_products, products.size() * 2), "cudaMalloc products");
+    cuda_check(cudaMemcpy(device_scales, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice),
+               "upload scales");
+    std::size_t failures = 0;
+    // The first words hold every nibble and every pair of high bits; the rest are random.
+    const unsigned words[][2] = {{0x76543210u, 0xe4e4u}, {0xfedcba98u, 0x1b1bu}, {0x01234567u, 0xffffu},
+                                 {0x89abcdefu, 0x0000u}, {rng(), rng()},         {rng(), rng()}};
+    for (const auto& [word, high] : words) {
+        scaled_codes<<<(count + 255) / 256, 256>>>(count, device_scales, word, high,
+                                                   device_products);
+        cuda_check_last_launch("scaled codes");
+        cuda_check(cudaMemcpy(products.data(), device_products, products.size() * 2,
+                              cudaMemcpyDeviceToHost),
+                   "download products");
+        for (int lane = 0; lane < 8; ++lane) {
+            const int nibble = int((word >> (4 * lane)) & 0xfu);
+            const int codes[kCodeFormats] = {
+                (nibble ^ 8) - 8,
+                ((nibble | int(((high >> lane) & 1u) << 4)) ^ 16) - 16,
+                ((nibble | int(((high >> (2 * lane)) & 3u) << 4)) ^ 32) - 32,
+            };
+            for (int i = 0; i < count; ++i) {
+                for (int format = 0; format < kCodeFormats; ++format) {
+                    // The product of a code and a binary16 value is exact in FP32.
+                    const float exact   = float(codes[format]) * f16_value(scales[i]);
+                    const float rounded = f16_value(f16_bits(std::fmin(std::fmax(exact, -65504.0F),
+                                                                      65504.0F)));
+                    const float got = f16_value(
+                        products[(std::size_t(i) * kCodeFormats + format) * 8 + lane]);
+                    if (got != rounded && ++failures <= 8) {
+                        std::cerr << "scaled codes: " << codes[format] << " * "
+                                  << f16_value(scales[i]) << " is " << got << ", expected "
+                                  << rounded << '\n';
+                    }
+                }
+            }
+        }
+    }
+    cuda_check(cudaFree(device_scales), "cudaFree");
+    cuda_check(cudaFree(device_products), "cudaFree");
+    std::cout << "scaled Q4, Q5 and Q6 codes: " << count << " scales, " << std::size(words)
+              << " words" << (failures == 0 ? "" : " FAILED") << '\n';
+    return failures == 0 ? 0 : 1;
 }
 
 // An output's bits must depend on its own row of A and column of B only: the record and snapshot
@@ -686,10 +804,15 @@ int main() {
                 std::cout << test.name << ": SKIP (no E4M3 m16n8k32 on sm_" << cc << ")\n";
                 continue;
             }
+            if (test.kind == Kind::f16_bf16 && cc < 75) {
+                std::cout << test.name << ": SKIP (no m16n8k8 on sm_" << cc << ")\n";
+                continue;
+            }
             failed += check_case(test, 512, rng);
         }
         failed += check_neighbor_independence(Kind::bf16, rng);
         failed += check_neighbor_independence(Kind::tf32, rng);
+        if (cc >= 75) { failed += check_scaled_codes(rng); }
         if (failed != 0) {
             std::cerr << failed << " MMA fragment case(s) failed\n";
             return 1;
