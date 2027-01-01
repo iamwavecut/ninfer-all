@@ -376,7 +376,9 @@ finishes well before the long prompt. Each arm runs on a fresh server of the sam
 replies and timings. For Gemma 4 (whose 2,048-token steps already serve short chats between steps
 without interleaving), Flint, Inkling 2 and Hy4-Flash (whose concurrent prompt passes change
 replies, so short-arm replies are not a parity check), pass `--busy-only`: it runs the alone long
-prompt and the busy arm (option off and on) and checks reply identity and streaming gaps.
+prompt and the busy arm (option off and on) and checks reply identity and streaming gaps. DeepSeek-V4.1
+reads a prompt in spans of up to 16,384 tokens, and the scheduler runs more decode rounds before such
+a step than a chat of 300 tokens lasts with DSpark: pass `--busy-only --chat-tokens 900`.
 
 ```bash
 python3 tests/test_interleave_live.py \

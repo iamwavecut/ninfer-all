@@ -282,6 +282,27 @@ vs 22.91 s, long 15.2 vs 20.5 s); the long wording differed by one word between 
 arms even with interleaving off, so that arm's parity is model concurrency nondeterminism, not a
 pause failure.
 
+On another RTX 3090 at 350 W, DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_M (`--ngram-table <Engram>
+--max-context 32768 --max-concurrency 2 --expert-residency disk`, 125 GB of RAM for 117 GiB of
+weights), one run an arm: a 12,203-token prompt, which this family reads in one step, arrived while
+a 900-token chat was already decoding. The long reply matched the alone run in every arm.
+
+| | Longest gap in the chat | Chat finished | Long prompt: first token |
+|---|---:|---:|---:|
+| `--spec dspark`, off | 11.83 s | 37.4 s | 23.4 s |
+| `--spec dspark`, on | 0.81 s | 40.0 s | 27.4 s |
+| `--spec none`, off | 11.58 s | 44.9 s | 18.7 s |
+| `--spec none`, on | 0.58 s | 46.8 s | 21.0 s |
+
+Three short chats that arrived during the read got their first token after 1.6 to 1.9 s with the
+option on and after 7.4 to 12.4 s with it off (`--spec none`), and the long prompt finished in 19.4
+instead of 14.7 s.
+
+The scheduler runs the decode rounds it owes before a prompt step. With the option on, it runs them
+between the step's layers instead. A chat short enough to end within those rounds therefore
+finishes later with the option on: with DSpark, a 300-token chat took 16.7 instead of 7.8 s, and its
+longest gap was 0.65 instead of 0.30 s.
+
 ### No waiting requests
 
 `--max-pending-requests 0` makes the capacity for generation requests, and the separate one for token

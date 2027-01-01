@@ -188,7 +188,7 @@ def arm(server, name, n, doc, options, short_at=SHORT_AT):
     return got
 
 
-def busy_arm(server, n, doc, options, label="busy"):
+def busy_arm(server, n, doc, options, label="busy", chat_tokens=300):
     """A long prompt arriving while another request is already decoding."""
     long = [{"role": "user", "content": doc +
              "Reply with the main topic of this log in one short sentence."}]
@@ -199,8 +199,9 @@ def busy_arm(server, n, doc, options, label="busy"):
     def chat():
         try:
             got["chat"] = server.ask(
-                [{"role": "user", "content": "List one hundred household objects, one per line."}],
-                300, t0, first_event=first)
+                [{"role": "user", "content": f"List {chat_tokens // 3} household objects, one per "
+                                             "line, numbered."}],
+                chat_tokens, t0, first_event=first)
         except Exception as error:  # noqa: BLE001 - reported below
             errors.append(f"chat: {type(error).__name__}: {error}")
             first.set()
@@ -240,6 +241,10 @@ def main():
     parser.add_argument("--busy-only", action="store_true",
                         help="run only the alone and busy (option off/on) arms, for a model that "
                              "pauses only while another request is decoding")
+    parser.add_argument("--chat-tokens", type=int, default=300,
+                        help="length of the chat that is decoding when the long prompt arrives; "
+                             "the scheduler runs decode rounds before a prompt step, and a chat "
+                             "that ends within them shows no gap with the option off")
     parser.add_argument("--port", type=int, default=18083)
     parser.add_argument("--max-context", type=int, default=524288)
     parser.add_argument("--doc-chars", type=int, default=310000)
@@ -253,8 +258,8 @@ def main():
         doc = f"[round {n} {args.seed}]\n" + document(args.doc_chars, f"{args.seed} {n}")
         alone = arm(server, "alone", n, doc, ())
         if args.busy_only:
-            busy_off = busy_arm(server, n, doc, (), "busy-off")
-            busy = busy_arm(server, n, doc, ("--interleave-prompts",), "busy")
+            busy_off = busy_arm(server, n, doc, (), "busy-off", args.chat_tokens)
+            busy = busy_arm(server, n, doc, ("--interleave-prompts",), "busy", args.chat_tokens)
             arms = {"alone": alone, "busy_off": busy_off, "busy": busy}
             results["rounds"].append(arms)
             (args.output_dir / "results.json").write_text(json.dumps(results, indent=1))
@@ -278,8 +283,8 @@ def main():
         short_at = tuple(round(scale * f, 2) for f in SHORT_FRACTIONS)
         off = arm(server, "off", n, doc, (), short_at)
         on = arm(server, "on", n, doc, ("--interleave-prompts",), short_at)
-        busy_off = busy_arm(server, n, doc, (), "busy-off")
-        busy = busy_arm(server, n, doc, ("--interleave-prompts",), "busy")
+        busy_off = busy_arm(server, n, doc, (), "busy-off", args.chat_tokens)
+        busy = busy_arm(server, n, doc, ("--interleave-prompts",), "busy", args.chat_tokens)
         arms = {"off": off, "on": on, "alone": alone, "busy": busy, "busy_off": busy_off,
                 "short_at": short_at}
         results["rounds"].append(arms)
