@@ -13,6 +13,15 @@ struct DmtpDrafter {
     Weight embedding;
     DFlash2Head head;
     int domain;
+    // The selector's codebooks: the model's, or copies on the device (place_codebooks).
+    Tensor predecessor = model.predecessor, successor = model.successor;
+    dflash2::DeviceCodebooks codebooks{};
+
+    // Device copies of the codebooks where they leave `reserve` bytes free.
+    bool place_codebooks(std::size_t reserve) {
+        return codebooks.place(predecessor.data, successor.data,
+                               std::size_t(predecessor.ne[0]) * predecessor.ne[1] * 2, reserve);
+    }
 
     void materialize(const DFlash2ContextCall& call, WorkspaceArena& work,
                      cudaStream_t stream) const;

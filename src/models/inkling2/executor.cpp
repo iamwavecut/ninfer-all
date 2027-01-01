@@ -844,6 +844,10 @@ struct Executor::Impl {
         if (!model.expert_banks().empty()) { plan_delivery(); }
         plan_guess();
         plan_ahead();
+        // The device cache of experts kept off the GPU is worth more than the codebooks.
+        if (spine && model.expert_banks().empty()) {
+            spine->place_codebooks(launch_reserve() + growable());
+        }
     }
 
     // The weight read-ahead of narrow decode calls over GGUF rows, with device experts on one

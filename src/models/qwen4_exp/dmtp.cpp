@@ -137,8 +137,8 @@ void DmtpDrafter::extend(int* ids, const Tensor& hidden, const int* frontiers, c
             cudaMemcpyAsync(base.data, frontiers + row, 4, cudaMemcpyDeviceToDevice, stream));
         Tensor drafts        = work.alloc(DType::I32, {steps, 1});
         Tensor probabilities = work.alloc(DType::FP32, {16, steps, 1});
-        ops::candidate_selector_path(candidates, scores, projected, pred, model.predecessor,
-                                     model.successor, base, greedy, drafts, probabilities, work,
+        ops::candidate_selector_path(candidates, scores, projected, pred, predecessor, successor,
+                                     base, greedy, drafts, probabilities, work,
                                      stream);
         ops::dmtp::store(drafts, ids + 2 * batch + row, batch, steps, stream);
     }

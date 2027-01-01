@@ -664,6 +664,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             throw std::logic_error("DFlash StateImage has no local fixed state");
         }
         dflash.emplace(backing, *plan.persistent.dflash, *local);
+        if (const auto& draft = parameters.draft; draft && draft->selector) {
+            dflash->predecessor_codebook = draft->selector->predecessor_codebook;
+            dflash->successor_codebook   = draft->selector->successor_codebook;
+        }
         if (const dspine::Model* drafter = parameters.dspine) {
             const auto& text   = parameters.text;
             const auto& config = parameters.model.config().text;
@@ -1009,6 +1013,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             work, device.stream);
         device.synchronize();
         work.reset();
+    }
+    // Beside experts kept off the GPU the device cache takes the room.
+    if (dflash && dflash->predecessor_codebook.data != nullptr && !experts) {
+        const Tensor& table = dflash->predecessor_codebook;
+        (void)dflash->codebooks.place(
+            dflash->predecessor_codebook.data, dflash->successor_codebook.data,
+            std::size_t(table.ne[0]) * table.ne[1] * sizeof(std::uint16_t), graph_allowance_bytes);
     }
     if (use_cuda_graph) {
         StartupPhaseScope graph_phase(startup_observer, StartupPhase::CudaGraphPrepare);

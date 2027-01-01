@@ -6,7 +6,6 @@
 #include "core/qtype.h"
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
-#include "models/dflash2/codebooks.h"
 #include "models/expert_parallel.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
@@ -487,10 +486,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                         {n + "target_features"});
         ids.selector_projection = b.parameter(n + "candidate_selector/hidden_projection",
                                               {rank, h}, {n + "final_hidden"});
-        const auto placement = dflash2::codebook_residency();
+        // The selector reads a few codebook rows a round: they stay in mapped host memory, and the
+        // device holds copies where it has room (dflash2::DeviceCodebooks).
         const auto codebook = [&](const std::string& name) {
             return b.direct(n + "candidate_selector/" + name, {fc.vocab_size, rank}, QType::BF16,
-                            placement);
+                            artifact::Residency::Mapped);
         };
         ids.predecessor = codebook("predecessor_codebook");
         ids.successor   = codebook("successor_codebook");

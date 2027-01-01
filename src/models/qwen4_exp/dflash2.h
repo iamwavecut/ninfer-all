@@ -13,6 +13,7 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "models/dflash2/codebooks.h"
 #include "models/qwen4_exp/config.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/weight_input.h"
@@ -107,12 +108,17 @@ public:
                     std::int32_t context_columns, std::uint32_t max_context,
                     std::size_t head_bytes);
 
+    // Device copies of the codebooks where they leave `reserve` bytes free
+    // (dflash2::DeviceCodebooks).
+    bool place_codebooks(std::size_t reserve);
+
     [[nodiscard]] std::uint32_t taps() const noexcept {
         return static_cast<std::uint32_t>(config_.target_layer_ids.size());
     }
 
 private:
     DFlash2Operands p_;
+    dflash2::DeviceCodebooks codebooks_;
     const DFlash2Config& config_;
     std::int32_t hidden_ = 0, vocab_ = 0, domain_ = 0;
     std::vector<CyclicKVCacheLayerView> ring_;

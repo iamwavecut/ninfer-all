@@ -12,7 +12,6 @@
 
 #include <cstdlib>
 #include <iostream>
-#include <string_view>
 
 int main() {
     using namespace ninfer;
@@ -29,25 +28,6 @@ int main() {
     const auto domain           = std::int32_t(model->resources().public_token_count);
     const std::uint32_t history = model->config().sliding_window + 100;
     int failures                = 0;
-    if (drafter) {
-        const auto* rank = model->drafter(0);
-        if (!rank) {
-            std::cerr << "Missing DFlash2 drafter on rank zero\n";
-            return 1;
-        }
-        const auto* value = std::getenv("NINFER_DFLASH_DEVICE_TABLES");
-        const auto expected = value && std::string_view(value) == "1" ? cudaMemoryTypeDevice
-                                                                      : cudaMemoryTypeHost;
-        for (const auto* table : {&rank->operands.predecessor_codebook,
-                                  &rank->operands.successor_codebook}) {
-            cudaPointerAttributes attributes{};
-            CUDA_CHECK(cudaPointerGetAttributes(&attributes, table->data));
-            if (attributes.type != expected || attributes.devicePointer != table->data) {
-                std::cerr << "Unexpected DFlash2 codebook residency or device address\n";
-                ++failures;
-            }
-        }
-    }
     for (const bool drafts : {false, true}) {
         if (drafts && !drafter) { break; }
         models::muse_glimmer::ExecutorOptions options;

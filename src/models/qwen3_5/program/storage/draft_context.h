@@ -2,6 +2,7 @@
 #include "models/qwen3_5/program/internal.h"
 
 #include "core/cyclic_kv_cache.h"
+#include "models/dflash2/codebooks.h"
 #include "models/qwen3_5/program/planning/startup.h"
 
 #include <cuda_runtime_api.h>
@@ -28,6 +29,9 @@ struct DFlashPersistentState {
     // --spec dspine: the drafter that materializes the context into `local` and proposes; the
     // Program owns it. Null for DFlash and DFlash2, whose weights are the model's.
     const dspine::Drafter* dspine = nullptr;
+    // --spec dflash2: the selector's codebooks, the model's or copies on the device.
+    Tensor predecessor_codebook, successor_codebook;
+    dflash2::DeviceCodebooks codebooks;
 
     DFlashPersistentState(DeviceSpan backing, const DFlashPersistentLayout& layout,
                           CyclicKVCache& local_state);
