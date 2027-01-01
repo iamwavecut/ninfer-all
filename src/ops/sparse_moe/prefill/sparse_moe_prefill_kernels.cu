@@ -56,7 +56,7 @@ constexpr int kRouterSimtMaxTokens = 16;
 // The cooperative products below take BF16 weights and activation columns, except in the images of
 // cards without BF16 tensor cores: a Turing image multiplies FP16 weights by BF16 columns
 // (mma_rows_bf16_column), a Volta image FP16 weights by FP16 columns (sm70_f16_tile.cuh).
-#if defined(NINFER_SM70_DEVICE) || defined(NINFER_SM75_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE) || defined(NINFER_SM75_DEVICE)
 #    define NINFER_F16_TILES
 #endif
 
@@ -94,11 +94,11 @@ __device__ __forceinline__ unsigned q8_weight_pair(std::uint16_t codes, std::uin
 // The stages of activation columns that a thread has filled. In a Volta image they hold FP16, and
 // `beyond` marks those with a value that FP16 saturates.
 struct ColumnStages {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
     unsigned beyond = 0;
 #endif
     __device__ __forceinline__ void start([[maybe_unused]] int stage) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
         beyond &= ~(1u << stage);
 #endif
     }
@@ -106,7 +106,7 @@ struct ColumnStages {
     // Eight values, zeros if the column is not present.
     __device__ __forceinline__ void copy([[maybe_unused]] int stage, __nv_bfloat16* dst,
                                          const __nv_bfloat16* src, bool present) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
         if (sm70::stage_f16_column(dst, src, present)) { beyond |= 1u << stage; }
 #else
         cp_async_zfill<16, Cache::cg>(dst, src, present ? 16 : 0);
@@ -115,7 +115,7 @@ struct ColumnStages {
 
     // The block's barrier before it uses a stage. True if some thread saturated a value of it.
     __device__ __forceinline__ bool wait([[maybe_unused]] int stage) const {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
         return __syncthreads_or((beyond >> stage) & 1u) != 0;
 #else
         __syncthreads();
@@ -124,7 +124,7 @@ struct ColumnStages {
     }
 };
 
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
 // The sums of 64 rows by 8 ColumnTiles columns on Volta's tensor cores.
 template <int ColumnTiles>
 struct VoltaSums {
@@ -245,7 +245,7 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
 
     float acc[4] = {};
     ColumnStages staged;
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
     float volta[8] = {};
     const sm70::TileLane at;
 #endif
@@ -293,7 +293,7 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
         cp_wait<kRouterStages - 1>();
         [[maybe_unused]] const bool saturated = staged.wait(stage);
 
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
         sm70::add_tile16(volta, Ws[stage], Xs[stage], warp * 8, at);
         // Quad pairs 2 and 3 hold the other half of K for the same rows.
         if (saturated && at.quad < 2) {
@@ -329,7 +329,7 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
         cp_commit();
     }
     cp_wait<0>();
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
     sm70::join_tile16(volta);
     const float4 joined = sm70::m16n8_sums(volta, 0);
     acc[0]              = joined.x;
@@ -725,7 +725,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
         }
         float acc[4][WarpNT][4] = {};
         ColumnStages staged;
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
         VoltaSums<WarpNT> volta;
 #endif
 
@@ -811,7 +811,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
             __syncthreads();
 
             if (warp * WarpCols < cols) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
                 VoltaSums<WarpNT> partial;
                 partial.add(As, Bs[stage], warp * WarpCols, saturated,
                             [&](int c) -> const __nv_bfloat16* {
@@ -905,7 +905,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
         __syncthreads();
 
         if (warp * WarpCols < cols) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
 #    pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
 #    pragma unroll
@@ -984,7 +984,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
             const int cols  = count - column_base < kExpertBN ? count - column_base : kExpertBN;
             float acc[4][4] = {};
             ColumnStages staged;
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
             VoltaSums<1> volta;
 #endif
 
@@ -1077,7 +1077,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
             }
 
             if (warp * 8 < cols) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
                 volta.add(As, Bs[stage], warp * 8, saturated, [&](int c) -> const __nv_bfloat16* {
                     return c < cols
                                ? input +
@@ -1117,7 +1117,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
         __syncthreads();
 
         if (warp * 8 < cols) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
 #    pragma unroll
             for (int mi = 0; mi < 4; ++mi) { volta.to_m16n8(acc[mi], mi, 0); }
 #endif
@@ -1235,7 +1235,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
         const int cols        = count - column_base < ExpertBN ? count - column_base : ExpertBN;
         float acc[4][4]       = {};
         ColumnStages staged;
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
         VoltaSums<1> volta;
 #endif
 
@@ -1325,7 +1325,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
             __syncthreads();
 
             if (warp * 8 < cols) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
                 volta.add(As, Bs[stage], warp * 8, saturated, [&](int c) -> const __nv_bfloat16* {
                     return c < cols ? activation +
                                           static_cast<std::int64_t>(begin + column_base + c) *
@@ -1364,7 +1364,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
         __syncthreads();
 
         if (warp * 8 < cols) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
 #    pragma unroll
             for (int mi = 0; mi < 4; ++mi) { volta.to_m16n8(acc[mi], mi, 0); }
 #endif
@@ -1440,7 +1440,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
             const int cols  = count - column_base < kExpertBN ? count - column_base : kExpertBN;
             float acc[4][4] = {};
             ColumnStages staged;
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
             VoltaSums<1> volta;
 #endif
 
@@ -1531,7 +1531,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
             }
 
             if (warp * 8 < cols) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
                 volta.add(As, Bs[stage], warp * 8, saturated, [&](int c) -> const __nv_bfloat16* {
                     return c < cols ? input +
                                           static_cast<std::int64_t>(begin + column_base + c) *
@@ -1571,7 +1571,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
         __syncthreads();
 
         if (warp * 8 < cols) {
-#if defined(NINFER_SM70_DEVICE)
+#if defined(NINFER_VOLTA_DEVICE)
 #    pragma unroll
             for (int mi = 0; mi < 4; ++mi) { volta.to_m16n8(acc[mi], mi, 0); }
 #endif

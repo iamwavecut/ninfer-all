@@ -20,6 +20,11 @@
 
 #include <cstdint>
 
+// Volta device code alone. NINFER_SM70_DEVICE covers Pascal too, which has no tensor cores.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
+#    define NINFER_VOLTA_DEVICE 1
+#endif
+
 namespace ninfer::ops::detail::sm70 {
 
 __device__ __forceinline__ void hmma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0,
@@ -36,6 +41,9 @@ __device__ __forceinline__ void hmma884(float (&c)[8], unsigned a0, unsigned a1,
     (void)a1;
     (void)b0;
     (void)b1;
+#    if defined(__CUDA_ARCH__)
+    asm volatile("trap;"); // no other card has the instruction
+#    endif
 #endif
 }
 
