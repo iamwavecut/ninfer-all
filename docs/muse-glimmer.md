@@ -42,12 +42,12 @@ ninfer "$model" --max-context 8192 --reasoning-effort low --max-new 200 \
 ninfer-serve "$model" --port 8080
 ```
 
-On a 24 GB RTX 4090 the weights take 17.8 GiB of the device with the vision tower and the
-drafter (1.7 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
-memory). With one sequence, an F16 cache of 65,536 tokens leaves 2.96 GiB free, one of 131,072
-tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.61 GiB
-(`--memory-plan`). On an RTX 5090, one sequence of 8,192 tokens with prompt chunks of 2,048 takes
-508 MiB of workspace without drafts.
+On a 24 GB RTX 4090 the weights take 17.8 GiB of the device with the vision tower and the drafter
+(1.7 GiB of them the drafter's). Its two selector codebooks (197 MiB) go to the device too where
+that much is left after the cache, and otherwise stay in mapped host memory. With one sequence, an
+F16 cache of 65,536 tokens leaves 2.96 GiB free, one of 131,072 tokens (`configs/muse-glimmer.ini`)
+1.90 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.61 GiB (`--memory-plan`). On an RTX 5090, one
+sequence of 8,192 tokens with prompt chunks of 2,048 takes 508 MiB of workspace without drafts.
 
 ## What runs
 

@@ -50,9 +50,10 @@ the launchers pass. DFlash2 accepts every draft count from 1 through 15. Both `g
 `nvfp4` artifacts use the same Engine route, including CUDA Graph, concurrent requests, sampling
 penalties, and prefix reuse. An artifact without the companion weights reports a missing DFlash2
 component when selected. Vision, MTP and DFlash follow the same rule: their weights are required
-only when that component is enabled at startup. In every family, DFlash2's two selector codebooks
-stay in mapped host memory, from which a round reads a few of their rows: with Qwen3.8-27B's
-248,320 tokens they would take 0.24 GiB of device memory in BF16.
+only when that component is enabled at startup. DFlash2's selector reads a few rows of two
+codebooks a round (with Qwen3.8-27B's 248,320 tokens 0.24 GiB in BF16). Every family copies them
+to the GPU at startup where memory is left after the caches, and reads them from mapped host memory
+where it is not, or where routed experts stream from host memory or disk. The drafts are the same.
 
 A Qwen3.6-35B-A3B artifact converted with
 [incoai's DFlash2 drafter](https://huggingface.co/incoai/Qwen3.6-35B-A3B-DFlash2)
