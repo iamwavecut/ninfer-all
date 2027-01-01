@@ -22,6 +22,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 5060 Ti, 16 GB, two and four | Linux | Qwen3.8-27B NVFP4 | `--tensor-parallel` prompts to 28.8K tokens, KV capacity | [RTX 5060 Ti](#rtx-5060-ti-two-and-four-cards) |
 | RTX 5060 Ti, 16 GB, two | Linux | Qwen4-35B-A3B UD-Q4_K_XL | `--tensor-parallel` without peer access, DFlash2: decode over restarts and releases | [RTX 5060 Ti: Qwen4-35B-A3B](#rtx-5060-ti-qwen4-35b-a3b-on-two-cards) |
 | RTX 5060 Ti, 16 GB, two | Linux | Muse Glimmer 1.5 30B NVFP4 | `--tensor-parallel` without peer access: the default DFlash2 drafts for one, two and four clients, a restart with `--prefix-cache-file` | [RTX 5060 Ti: Muse Glimmer](#rtx-5060-ti-muse-glimmer-on-two-cards) |
+| RTX 5060 Ti, 16 GB, two | WDDM | Qwen4-35B-A3B UD-IQ4_XS, Inkling 2 Mini UD-IQ4_XS | `--tensor-parallel` with one context store for two requests of 262,144 tokens | [RTX 5060 Ti: shared context](#rtx-5060-ti-one-context-store-on-two-cards) |
 | Tesla T10, 16 GB, two | Linux | Inkling 2 Mini UD-IQ4_XS | `--tensor-parallel` without peer access, retrieval prompts to 261,760 tokens, against llama.cpp | [Tesla T10](#tesla-t10-two-cards) |
 | RTX 3070 Ti, 8 GB | Windows 11 | Inkling 2 Mini UD-IQ4_XS | experts in host memory, the largest context with `rk4v4`, a 168K-token retrieval prompt | [RTX 3070 Ti](#rtx-3070-ti-windows-11) |
 | RTX 3060, 12 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ2_S | a 3,038-token prompt with experts in host memory, two releases | [RTX 3060](#rtx-3060-wsl2) |
@@ -651,6 +652,32 @@ A stop with SIGTERM took 2.2 to 3.0 s with the save of 2.8 to 6.1 GiB, a start 1
 and about 21 s with 6.1 GiB. A restart without the LoRA reused nothing of the file and kept it for the
 next start with the LoRA. After a SIGKILL during the save the previous file was whole and worked.
 Image prompts were not tested.
+
+## RTX 5060 Ti: one context store on two cards
+
+Reported by @rodolphebertrand in
+[iamwavecut/ninfer-all#1801](https://github.com/iamwavecut/ninfer-all/issues/1801), 31 December
+2026 and 1 January 2027: two RTX 5060 Ti 16 GB over OCuLink (PCIe 4.0 x4 each) without peer access, a
+Ryzen 9 8945HS, 64 GB of RAM, the WDDM driver, CUDA 13.4, build `2027-01-01.5+fc885c1`. Both models
+ran with `--devices 0,1 --tensor-parallel --max-context 262144 --max-concurrency 2` and
+`--kv-page-budget`, so two requests share one context store and each may use the whole window.
+
+| | Qwen4-35B-A3B UD-IQ4_XS | Inkling 2 Mini UD-IQ4_XS |
+|---|---|---|
+| `--tensor-split` | `40,60` | `30,70` |
+| `--kv-dtype` | `int8` | `rk8v4` |
+| Context store | 415,808 tokens | 298,112 tokens |
+| Two 67K-token prompts at once | about 44 s, about 2 s from the prefix cache | not reported |
+| Decode, one request | about 150 to 160 tok/s | not reported |
+
+With Qwen4-35B-A3B, device 1 was about 158 MiB over its WDDM budget at 262,144 tokens and 4 MiB over
+at 196,608. The server worked in both cases.
+
+Inkling 2 keeps its attention and the whole KV cache on device 0, so the uneven split and the narrower
+KV format make room for them there. With a more even split and the default `mxfp8` the same window
+first moved Vision to pinned host memory, then gave up the drafts, and then did not start. The startup
+log names each of these steps. With Vision in host memory and without drafts the reporter saw about
+half the decode speed.
 
 ## Tesla T10, two cards
 
