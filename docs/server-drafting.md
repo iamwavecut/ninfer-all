@@ -14,9 +14,11 @@ With `--adaptive-mtp`, `--draft-tokens K` is the most drafts an MTP round verifi
 as many for the next one as it verified, a copy round `K`. Qwen3.5-core artifacts run this way with 2 to 8
 slots unless `--spec` or `--draft-tokens` says otherwise. Each request tracks how far its drafts survive, position by
 position, with a fast and a slow moving average; the Engine prices each verification width from the
-round times it has measured at that width and batch size (a width not yet run is priced from a
-relative cost shape scaled by the widths that have; in the Flash-Next and Gemma 4 Engines, so is a
-width not run for 64 rounds, whose time may date from a cold expert cache) and picks the width with
+round times it has measured at that width and batch size for the requests that run (a width they have
+not run is priced by how the widths compared at startup and for earlier requests; an Engine without
+startup times takes one and three drafts in turn in its first rounds; in the Flash-Next
+and Gemma 4 Engines a round of several requests also leaves out times more than 64 rounds old, which
+may date from a cold expert cache) and picks the width with
 the most expected committed tokens per second over this round and the next. A width changes only
 after it has won several rounds, and a width is probed upward when every row's drafts have kept
 surviving. The widths are 1 and 3 to `K` (two drafts commit tokens at about the rate of the better
