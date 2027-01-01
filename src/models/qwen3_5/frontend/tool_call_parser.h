@@ -235,9 +235,10 @@ struct ParsedToolCallOutput {
 [[nodiscard]] std::optional<std::string> close_trailing_containers(std::string_view json);
 
 // A call's JSON, read a byte at a time: where its value ends, and its text with the opening quotes
-// that the model left out of parameter names (`{"path": "a", line": 1}`). Only a declared
-// parameter of `tool` gets one, in the object of the arguments, `arguments_depth` objects deep;
-// JSON without such a name comes back as it is.
+// that the model left out of parameter names (`{"path": "a", line": 1}`) and escapes for raw
+// control bytes (`< 0x20`) inside strings. Only a declared parameter of `tool` gets a missing
+// opening quote, in the object of the arguments, `arguments_depth` objects deep; JSON without
+// either repair comes back as it is.
 class CallJson {
 public:
     explicit CallJson(const ToolCallOutputContract::Tool* tool = nullptr,
@@ -252,7 +253,7 @@ public:
 
     [[nodiscard]] const std::string& text() const noexcept { return text_; }
 
-    // Whether the text has quotes that the model left out.
+    // Whether the text was repaired (missing opening quotes supplied or raw control bytes escaped).
     [[nodiscard]] bool repaired() const noexcept { return repaired_; }
 
 private:

@@ -1024,6 +1024,17 @@ void test_tool_calls() {
         streamed.clear();
         expect(run(other, streamed).tool_calls.empty() && streamed == other,
                "an undeclared name stays as written: " + streamed);
+        // Raw control characters inside string arguments are escaped when the call is closed.
+        streamed.clear();
+        const std::string raw_ctrl =
+            open + "{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\n\t\xC3\xA9\"}}" + close;
+        const auto ctrl_terminal = run(raw_ctrl, streamed);
+        expect(streamed.empty() && ctrl_terminal.tool_calls.size() == 1 &&
+                   Json::parse(ctrl_terminal.tool_calls[0].arguments_json) ==
+                       Json({{"city", "Oslo\n\t\xC3\xA9"}}) &&
+                   ctrl_terminal.diagnostics.recovered &&
+                   ctrl_terminal.diagnostics.recovered_call_count == 1,
+               "raw control chars in Inkling call arguments are escaped: " + streamed);
         // The same JSON cut off at the output limit stays content: its arguments may be
         // incomplete.
         streamed.clear();

@@ -1745,17 +1745,41 @@ std::optional<std::string> close_trailing_containers(std::string_view json) {
 }
 
 bool CallJson::take(char byte) {
-    text_.push_back(byte);
     if (in_string_) {
         if (escaped_) {
             escaped_ = false;
+            text_.push_back(byte);
         } else if (byte == '\\') {
             escaped_ = true;
+            text_.push_back(byte);
         } else if (byte == '"') {
             in_string_ = false;
+            text_.push_back(byte);
+        } else if (const auto u = static_cast<unsigned char>(byte); u < 0x20U) {
+            switch (u) {
+            case '\n':
+                text_.append("\\n");
+                break;
+            case '\r':
+                text_.append("\\r");
+                break;
+            case '\t':
+                text_.append("\\t");
+                break;
+            default: {
+                constexpr char kHex[] = "0123456789abcdef";
+                const char escape[6]  = {'\\', 'u', '0', '0', kHex[u >> 4U], kHex[u & 0x0FU]};
+                text_.append(escape, sizeof(escape));
+                break;
+            }
+            }
+            repaired_ = true;
+        } else {
+            text_.push_back(byte);
         }
         return false;
     }
+    text_.push_back(byte);
     if (key_ == Key::Expected && !is_format_whitespace(byte)) {
         key_  = Key::Bare;
         bare_ = text_.size() - 1;

@@ -199,8 +199,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   strings, causal scoring (`ninfer-perplexity`), and the model's tool calls: a block whose header
   names the function and whose JSON body (`<|content_invoke_tool_json|>{"name":...,"args":{...}}`)
   becomes an OpenAI tool call. A body the model closes with `<|end_message|>` while it lacks only
-  the closing braces or brackets after its last whole value, or the opening quote of a declared
-  parameter's name, is read with them supplied (the request log counts it as a recovered call); a
+  the closing braces or brackets after its last whole value, lacks the opening quote of a declared
+  parameter's name, or contains raw control characters inside a string value, is repaired and read
+  (the request log counts it as a recovered call); a
   body that ends inside a value, or that the output limit cuts off, returns as text. With
   `--structured-output`, a response format and strict tool arguments hold under their grammars: a
   strict call's JSON names a declared function with its arguments under the tool's schema, and
