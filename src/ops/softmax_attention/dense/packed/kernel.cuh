@@ -15,11 +15,9 @@ namespace ninfer::ops {
 
 inline constexpr int kPackedAttentionBr      = 64;
 inline constexpr int kPackedAttentionBc      = 64;
-inline constexpr int kPackedAttentionPaddedD = 128;
-
-constexpr int packed_attention_padded_d(int d) {
-    return ((d + 15) / 16) * 16;
-}
+// A head's values in shared memory: whole 16-value steps of the tensor cores.
+template <int D>
+inline constexpr int kPackedAttentionPaddedD = (D + 15) / 16 * 16;
 
 struct alignas(16) PackedAttentionTile {
     std::int32_t q0;
@@ -46,6 +44,8 @@ packed_attention_ptr(const __nv_bfloat16* data, std::int64_t stride_d, std::int6
            static_cast<std::int64_t>(h) * stride_h + static_cast<std::int64_t>(t) * stride_t;
 }
 
+// A row's 16-byte chunks trade places by this mask, so that the eight rows a tensor core reads at
+// once lie in different banks.
 template <int Dp>
 __device__ __forceinline__ int packed_attention_swz_xor(int row) {
     if constexpr (Dp == 80) {
@@ -94,7 +94,7 @@ __device__ __forceinline__ void
 packed_attention_stage_q(__nv_bfloat16* dst, const __nv_bfloat16* q, int q0, int end, int head,
                          int tid, std::int64_t stride_d, std::int64_t stride_h,
                          std::int64_t stride_t) {
-    constexpr int Dp         = packed_attention_padded_d(D);
+    constexpr int Dp         = kPackedAttentionPaddedD<D>;
     constexpr int VecsPerRow = Dp / 8;
     for (int chunk = tid; chunk < Br * VecsPerRow; chunk += Threads) {
         const int row       = chunk / VecsPerRow;
@@ -112,7 +112,7 @@ __device__ __forceinline__ void
 packed_attention_stage_kv(__nv_bfloat16* dst, const __nv_bfloat16* src, int key0, int end, int head,
                           int tid, std::int64_t stride_d, std::int64_t stride_h,
                           std::int64_t stride_t) {
-    constexpr int Dp         = packed_attention_padded_d(D);
+    constexpr int Dp         = kPackedAttentionPaddedD<D>;
     constexpr int VecsPerRow = Dp / 8;
     for (int chunk = tid; chunk < Bc * VecsPerRow; chunk += Threads) {
         const int row       = chunk / VecsPerRow;
@@ -137,7 +137,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
     static_assert(Br == 16 || Br == 32 || Br == 64);
     static_assert(Bc == 16 || Bc == 32 || Bc == 64);
     static_assert(D == 64 || D == 72 || D == 96 || D == 128);
-    constexpr int Dp            = packed_attention_padded_d(D);
+    constexpr int Dp            = kPackedAttentionPaddedD<D>;
     constexpr int Threads       = Br * 2;
     constexpr int QKNt          = Bc / 8;
     constexpr int QKKs          = (D + 15) / 16;
