@@ -17,6 +17,7 @@
 #include "core/weight.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/unbiased_codes.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/q6/q6_launch.h"
 #include "ops/linear/q6/q6_rowsplit_storage.cuh"

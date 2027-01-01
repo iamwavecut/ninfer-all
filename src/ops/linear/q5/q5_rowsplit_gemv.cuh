@@ -28,6 +28,7 @@
 #include "ops/common/math.cuh" // bf16x2_bits_to_float2, for the widened consume loop
 #include "ops/common/math.h"
 #include "ops/common/memory.cuh"
+#include "ops/common/unbiased_codes.cuh"
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>

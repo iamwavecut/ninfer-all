@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/math.cuh"
+#include "ops/common/unbiased_codes.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
