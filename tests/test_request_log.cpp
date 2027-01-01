@@ -65,6 +65,26 @@ int main() {
                           "the plan must count each rank and its expert cache exactly once");
     }
 
+    {
+        ninfer::EngineOptions engine;
+        engine.enable_vision       = true;
+        engine.vision_residency    = ninfer::VisionResidency::Resident;
+        engine.speculative.backend = ninfer::SpeculativeBackend::DSpark;
+        failures +=
+            check(render_drafts_and_vision(engine) == "speculation | dspark | Vision on the GPU",
+                  "the startup summary must name the drafter and Vision's place");
+        // The Engine gave both up at startup.
+        engine.vision_residency    = ninfer::VisionResidency::Overlay;
+        engine.speculative.backend = ninfer::SpeculativeBackend::None;
+        failures += check(render_drafts_and_vision(engine) ==
+                              "speculation | none | Vision in pinned host memory",
+                          "the startup summary must show what the Engine gave up");
+        engine.enable_vision                  = false;
+        engine.speculative.ngram_draft_tokens = 8;
+        failures += check(render_drafts_and_vision(engine) == "speculation | none + context lookup",
+                          "the startup summary must name the context lookup");
+    }
+
     bool protected_artifact_rejected = false;
     try {
         JsonlRequestLog unsafe("same-path.ninfer", "same-path.ninfer");
