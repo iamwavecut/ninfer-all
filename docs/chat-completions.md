@@ -439,8 +439,9 @@ anything but `low`, `medium` and `xhigh`. NInfer renders each value once when th
 and a request for a value the template rejects renders with the nearest accepted value, a tie
 rounding up: on Qwen3.8, `high` and `max` render as `xhigh` and `minimal` as `low`, so clients such
 as Claude Code that send `high` work against it, while a template that accepts `high` receives it.
-DeepSeek-V4.1 accepts `low`, `high` and `max` and renders `xhigh` as `high`, as its release's chat
-template does.
+DeepSeek-V4.1 and Mistral 5 accept `low`, `high` and `max` and render `xhigh` as `high` instead of
+`max` (DeepSeek's release template maps `xhigh` to `high`'s budget, and Mistral 5 reserves `max` for
+explicit `max` requests).
 This applies to every endpoint, `chat_template_kwargs.reasoning_effort`,
 `--default-reasoning-effort` and the CLI's `--reasoning-effort`. `off` is accepted as an alias for
 `none` (disabling thinking), and both map to whichever disable keyword the template accepts (`none`,

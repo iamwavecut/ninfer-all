@@ -114,7 +114,7 @@ constexpr std::array<std::string_view, 6> kThinkingEfforts = {"minimal", "low", 
 // Templates accept different effort sets (the official Qwen3.8 template only low, medium and
 // xhigh), while clients send the standard values. A rejected effort becomes the nearest accepted
 // one, and a tie rounds up so the request thinks at least as much as it asked: high and max
-// become xhigh there. DeepSeek's release gives xhigh the budget of high, not of max. A template
+// become xhigh there. DeepSeek and Mistral 5 give xhigh the budget of high, not of max. A template
 // that accepts none keeps the request's value and its error.
 std::string_view accepted_effort(std::string_view requested, std::uint8_t accepted,
                                  ToolCallSyntax syntax) {
@@ -123,7 +123,8 @@ std::string_view accepted_effort(std::string_view requested, std::uint8_t accept
     const auto index = static_cast<std::size_t>(found - kThinkingEfforts.begin());
     const auto has   = [&](std::size_t i) { return ((accepted >> i) & 1U) != 0; };
     if (has(index)) return requested;
-    if (syntax == ToolCallSyntax::DeepSeek && requested == "xhigh")
+    if ((syntax == ToolCallSyntax::DeepSeek || syntax == ToolCallSyntax::Mistral5) &&
+        requested == "xhigh")
         return accepted_effort("high", accepted, syntax);
     for (std::size_t distance = 1; distance < kThinkingEfforts.size(); ++distance) {
         if (index + distance < kThinkingEfforts.size() && has(index + distance))
