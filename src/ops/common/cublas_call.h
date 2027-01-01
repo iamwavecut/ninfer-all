@@ -20,10 +20,15 @@
 
 namespace ninfer::ops::detail {
 
+// The sums of a product that cuBLAS splits over its inputs stay FP32 until the last one. By default
+// it adds them in the output's type: with BF16 rows out, 27 to 41% of an RTX 4090's values then
+// missed the FP32 sum's nearest BF16 value, some by two steps. FP32 outputs do not change.
+inline constexpr cublasMath_t kFullSums = CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION;
+
 // What a product depends on besides its arguments. Every CublasCall sets all of it.
 struct CublasModes {
     cublasPointerMode_t scalars = CUBLAS_POINTER_MODE_HOST;
-    cublasMath_t math           = CUBLAS_DEFAULT_MATH;
+    cublasMath_t math           = kFullSums;
 };
 
 class CublasCall {

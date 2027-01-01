@@ -43,11 +43,7 @@ bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
                                     stream)) {
         return true;
     }
-    // A split-K reduction rounded to BF16 before the last sum can violate the FP32
-    // accumulator contract even for a BF16 result. Lt above excludes split-K entirely.
-    CublasModes modes;
-    if (out.dtype == DType::BF16) { modes.math = CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION; }
-    const CublasCall blas(stream, std::nothrow, modes);
+    const CublasCall blas(stream, std::nothrow);
     if (!blas) { return false; }
     const float alpha = 1.0f, beta = 0.0f;
     const cublasStatus_t status = cublasGemmEx(
