@@ -90,6 +90,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [ZanePoe](https://github.com/ZanePoe) | the first-use allocation during CUDA Graph capture with Mistral 5 Nano STQ on Turing ([#1587](https://github.com/iamwavecut/ninfer-all/issues/1587)); the request for Agnes-3.1-Flash ([#1804](https://github.com/iamwavecut/ninfer-all/issues/1804)) |
 | [slackerman94](https://github.com/slackerman94) | the Windows router that loaded a model with experts in RAM only once ([#1722](https://github.com/iamwavecut/ninfer-all/issues/1722)) |
 | [kakakolaka](https://github.com/kakakolaka) | the Desktop installation that failed on the combined Windows archive ([#1774](https://github.com/iamwavecut/ninfer-all/issues/1774)) |
+| [wpsadmns](https://github.com/wpsadmns) | the gain of DFlash2's selector codebooks in GPU memory, measured behind a variable ([#1837](https://github.com/iamwavecut/ninfer-all/pull/1837)), which every family now takes by itself |
 | [rodolphebertrand](https://github.com/rodolphebertrand) | the case for one Qwen4 context store over two GPUs ([#1801](https://github.com/iamwavecut/ninfer-all/issues/1801)) |
 | [skemp117](https://github.com/skemp117) | the count of broken tool calls from agents that never send `strict`, behind `--strict-tools` ([#1284](https://github.com/iamwavecut/ninfer-all/issues/1284)) |
 | [plox9948](https://github.com/plox9948) | the [Basalt report](https://github.com/jesdga95/basalt/issues/5685) on draft prices that grow without end, which led to the same fault in the adaptive MTP planner here |

@@ -1014,8 +1014,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         device.synchronize();
         work.reset();
     }
-    // Beside experts kept off the GPU the device cache takes the room.
-    if (dflash && dflash->predecessor_codebook.data != nullptr && !experts) {
+    // Beside experts kept off the GPU the device cache takes the room. A model suspend gives back
+    // all device memory and keeps the addresses in the graphs, which these copies do not do.
+    if (dflash && dflash->predecessor_codebook.data != nullptr && !experts &&
+        !suspendable.enabled) {
         const Tensor& table = dflash->predecessor_codebook;
         (void)dflash->codebooks.place(
             dflash->predecessor_codebook.data, dflash->successor_codebook.data,

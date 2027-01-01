@@ -11,7 +11,9 @@ bool DeviceCodebooks::place(void*& predecessor, void*& successor, std::size_t by
     std::size_t free = 0, total = 0;
     CUDA_CHECK(cudaMemGetInfo(&free, &total));
     if (free < 2 * stride + reserve + kSpareBytes) { return false; }
-    tables_ = DeviceBuffer(2 * stride);
+    try {
+        tables_ = DeviceBuffer(2 * stride);
+    } catch (const DeviceMemoryExhausted&) { return false; }
     auto* to = static_cast<std::byte*>(tables_.p);
     for (void** table : {&predecessor, &successor}) {
         CUDA_CHECK(cudaMemcpy(to, *table, bytes, cudaMemcpyDefault));

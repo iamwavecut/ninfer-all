@@ -26,7 +26,11 @@ void expect(bool condition, const char* label) {
 } // namespace
 
 int main() {
-    if (ninfer::test::cuda_unavailable()) { return 77; }
+    int devices      = 0;
+    const auto found = cudaGetDeviceCount(&devices);
+    if (ninfer::test::cuda_unavailable(found) || (found == cudaSuccess && devices == 0)) {
+        return 77;
+    }
     // An odd row count, so that the second copy starts behind padding.
     constexpr std::size_t count = 4099 * 256 + 1, bytes = count * sizeof(std::uint16_t);
     std::uint16_t *host[2] = {}, *mapped[2] = {};
