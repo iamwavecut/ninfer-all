@@ -6,6 +6,7 @@
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 #include "text/structured_output.h"
 
 #include <nlohmann/json.hpp>
@@ -2938,8 +2939,108 @@ int test_open_example_before_a_call() {
     return failures;
 }
 
+int test_call_json_control_character_escaping() {
+    int failures    = 0;
+    const auto feed = [](std::string_view input,
+                         const fi::ToolCallOutputContract::Tool* tool = nullptr) {
+        fi::CallJson json(tool);
+        bool closed = false;
+        for (const char byte : input) { closed = json.take(byte); }
+        return std::pair{std::move(json), closed};
+    };
+
+    {
+        // Raw newline, carriage return, and tab inside string values are escaped and marked
+        // repaired.
+        const auto [json, closed] =
+            feed("{\"code\": \"def f():\n\treturn 1\r\n\"}");
+        failures += check(closed && json.repaired(),
+                          "raw \\n/\\r/\\t inside string should close and mark repaired");
+        const auto parsed = ninfer::text::parse_exact_json(json.text());
+        failures += check(parsed.is_object() &&
+                              parsed.at("code") == "def f():\n\treturn 1\r\n",
+                          "raw \\n/\\r/\\t round-trip failed: " + json.text());
+    }
+    {
+        // Other raw control bytes (< 0x20), including NUL, backspace, form feed, ESC, and 0x1f,
+        // become \u00XX escapes.
+        std::string raw = "{\"v\":\"";
+        raw.push_back('\0');
+        raw.push_back('\x01');
+        raw.push_back('\b');
+        raw.push_back('\f');
+        raw.push_back('\x1b');
+        raw.push_back('\x1f');
+        raw += "\"}";
+        const auto [json, closed] = feed(raw);
+        failures += check(closed && json.repaired(),
+                          "raw <0x20 control bytes should close and mark repaired");
+        failures += check(json.text() ==
+                              R"({"v":"\u0000\u0001\u0008\u000c\u001b\u001f"})",
+                          "unexpected \\u00XX escape output: " + json.text());
+        const auto parsed = ninfer::text::parse_exact_json(json.text());
+        std::string expected;
+        expected.push_back('\0');
+        expected.push_back('\x01');
+        expected.push_back('\b');
+        expected.push_back('\f');
+        expected.push_back('\x1b');
+        expected.push_back('\x1f');
+        failures += check(parsed.is_object() && parsed.at("v").get<std::string>() == expected,
+                          "raw <0x20 control bytes did not round-trip");
+    }
+    {
+        // Valid JSON escapes and multi-byte UTF-8 (>= 0x80) and DEL (0x7f) stay untouched and
+        // un-repaired.
+        const std::string valid =
+            "{\"code\": \"caf\xC3\xA9 \xE2\x80\x94 \xE6\x9D\xB1\xE4\xBA\xAC "
+            "\xF0\x9F\x9A\x80 \x7F\\n\\r\\t\\\\\\\"line\"}";
+        const auto [json, closed] = feed(valid);
+        failures += check(closed && !json.repaired() && json.text() == valid,
+                          "valid escaped string and UTF-8 should stay untouched: " + json.text());
+        const auto parsed = ninfer::text::parse_exact_json(json.text());
+        failures += check(parsed.is_object() &&
+                              parsed.at("code") ==
+                                  "caf\xC3\xA9 \xE2\x80\x94 \xE6\x9D\xB1\xE4\xBA\xAC "
+                                  "\xF0\x9F\x9A\x80 \x7F\n\r\t\\\"line",
+                          "UTF-8 + valid escapes round-trip failed");
+    }
+    {
+        // An escaped backslash immediately before a raw newline escapes the newline without
+        // disturbing the backslash escape.
+        const std::string raw     = "{\"s\": \"a\\\\\nb\"}";
+        const auto [json, closed] = feed(raw);
+        failures += check(closed && json.repaired(),
+                          "escaped backslash before raw newline should repair");
+        const auto parsed = ninfer::text::parse_exact_json(json.text());
+        failures += check(parsed.is_object() && parsed.at("s") == "a\\\nb",
+                          "escaped backslash + raw newline round-trip failed: " + json.text());
+    }
+    {
+        // Pretty-printed JSON with newlines and tabs outside strings is valid and not repaired.
+        const std::string pretty  = "{\n\t\"a\": \"ok\",\r\n\t\"b\": 2\n}";
+        const auto [json, closed] = feed(pretty);
+        failures += check(closed && !json.repaired() && json.text() == pretty,
+                          "whitespace outside strings should not be repaired");
+    }
+    {
+        // Raw control characters inside strings compose with missing parameter opening quotes.
+        const std::vector<std::string> defs = {tool_definition(
+            "run", Json{{"code", Json{{"type", "string"}}}, {"line", Json{{"type", "integer"}}}})};
+        const auto contract       = contract_from_definitions(defs);
+        const auto* tool          = fi::declared_tool("run", contract.get());
+        const auto [json, closed] = feed("{\"code\": \"a\nb\", line\": 7}", tool);
+        const auto parsed         = ninfer::text::parse_exact_json(json.text());
+        failures += check(closed && json.repaired() && parsed.is_object() &&
+                              parsed.at("code") == "a\nb" && parsed.at("line") == 7,
+                          "combined control-char + missing-quote repair failed: " + json.text());
+    }
+    return failures;
+}
+
 int main() {
     int failures = 0;
+    failures += test_call_json_control_character_escaping();
     failures += test_code_quotes_of_every_dialect();
     failures += test_open_example_before_a_call();
     failures += test_tagged_syntaxes();

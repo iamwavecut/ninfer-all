@@ -107,9 +107,9 @@ private:
 
 // parse_inkling_call for a call the model ended, with `<|end_message|>` or without: a JSON whose
 // last value is whole but which lacks the closers of the objects and arrays around it is read with
-// them appended, and one that lacks the opening quote of a parameter's name that `contract`
-// declares with it
-// (`repaired`). Anything else, a call ending inside a value included, reads only as it was written.
+// them appended, one that lacks the opening quote of a parameter's name that `contract` declares
+// with it, and one with raw control bytes inside a string with them escaped (`repaired`). Anything
+// else, a call ending inside a value included, reads only as it was written.
 [[nodiscard]] bool parse_closed_inkling_call(std::string_view region, std::string_view forced,
                                              const ToolCallOutputContract* contract,
                                              GeneratedToolCall& out, bool& repaired);

@@ -45,7 +45,8 @@ inline constexpr std::string_view kMistral5CallId     = "[CALL_ID]";
 // predicting a tool result, and is dropped. A call whose arguments are not one JSON object, or that
 // the turn cuts off, returns to content. Where the model ended the call itself after a whole object
 // or list and left out only the closers around it, the call is read with them, and so is one that
-// left out the opening quote of a declared parameter's name (CallJson). An unpaired quote makes the
+// left out the opening quote of a declared parameter's name or emitted unescaped control bytes
+// inside a JSON string (CallJson). An unpaired quote makes the
 // calls behind it part of a string: when a call that the model ended cannot be read, the next call
 // to a declared tool behind a closing bracket begins a call of its own.
 //
