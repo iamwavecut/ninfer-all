@@ -123,6 +123,34 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("Hy4-Flash stores its compressed MLA KV latents in F16 "
                                     "(--kv-dtype bf16 or fp16 only)");
     }
+    if (options.interleave_prompts) {
+        if (options.tensor_parallel || device.size() != 1) {
+            throw std::invalid_argument(
+                "Hy4-Flash: --interleave-prompts pauses prompt steps on one device");
+        }
+        if (options.kv_page_budget_mib != 0) {
+            throw std::invalid_argument(
+                "Hy4-Flash: --interleave-prompts cannot use --kv-page-budget");
+        }
+        if (options.expert_residency == ExpertResidency::Device) {
+            throw std::invalid_argument(
+                "Hy4-Flash: --interleave-prompts requires --expert-residency host or disk");
+        }
+        if (options.expert_cache_bytes) {
+            throw std::invalid_argument(
+                "Hy4-Flash: --interleave-prompts needs an elastic expert cache, not "
+                "--expert-cache-mib");
+        }
+        if (options.max_concurrency == 1) {
+            throw std::invalid_argument(
+                "Hy4-Flash: --interleave-prompts requires --max-concurrency at least 2");
+        }
+        if (dfly2) {
+            throw std::invalid_argument(
+                "Hy4-Flash: --interleave-prompts supports --spec none or context lookup, not the "
+                "DFly2 drafter");
+        }
+    }
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
@@ -294,6 +322,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         executor.sequences > 1 && std::max(drafter_drafts, lookups.rows) != 0 ? 8 : 0;
     executor.kv_page_budget_bytes      = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
+    executor.interleave_prompts        = options.interleave_prompts;
     executor.expert_dma_share          = hybrid.dma_share;
     if (offload) { executor.expert_split = options.tensor_split; }
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;

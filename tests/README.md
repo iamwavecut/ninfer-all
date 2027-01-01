@@ -334,18 +334,29 @@ the model did not produce the required conversation. Use `--spec none` on the se
 to check ordinary decoding.
 
 `tests/test_interleave_live.py` starts its own loopback servers and checks
-`--interleave-prompts` on a model whose executor pauses between prompt layers (Mistral 5) beside
-an elastic expert cache: one long prompt with three short chats arriving during its read, with the
-option on, without it and the long prompt alone; plus an arm where the long prompt arrives while
-another request is already decoding. With the option on each short chat reaches its first token
-while the long prompt is still reading and the long reply equals the one alone; with it off the
-short chats wait out the long read. The checks run each arm on a fresh server of the same build
-and compare replies and timings.
+`--interleave-prompts` on a model whose executor pauses between prompt layers (Mistral 5, Flint,
+Gemma 4, Inkling 2 or Hy4-Flash) beside an elastic expert cache: one long prompt with three short chats arriving during its read, with the
+option on, without it and the long prompt alone; plus a busy arm where the long prompt arrives while
+another request is already decoding, with the option off and on. With the option on each short chat
+reaches its first token while the long prompt is still reading and the long reply equals the one
+alone; with it off the short chats wait out the long read. The busy arm compares the longest gap
+between the decoding request's streamed tokens and its total with and without interleaving. The
+checks run each arm on a fresh server of the same build and compare replies and timings. For Gemma 4
+(whose 2,048-token steps already serve short chats between steps without interleaving), Flint,
+Inkling 2 and Hy4-Flash (whose concurrent prompt passes change replies, so short-arm replies are not
+a parity check), pass `--busy-only`: it runs the alone long prompt and the busy arm (option off and
+on) and checks reply identity and streaming gaps.
 
 ```bash
 python3 tests/test_interleave_live.py \
   --server build/apps/ninfer-serve --artifact /absolute/path/model.ninfer \
   --output-dir work/interleave-live --rounds 3
+
+# Gemma 4, Flint, Inkling 2 or Hy4-Flash: the pause path runs only beside an active decoder.
+python3 tests/test_interleave_live.py \
+  --server build/apps/ninfer-serve --artifact /absolute/path/model.ninfer \
+  --output-dir work/interleave-busy --rounds 1 --max-context 32768 --doc-chars 60000 \
+  --busy-only -- --spec none
 ```
 
 `tests/test_structured_output_live.py` runs a temporary loopback server and validates completed

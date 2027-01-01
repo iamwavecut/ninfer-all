@@ -360,6 +360,9 @@ struct Executor::Impl {
     int max_t = 0;
     DeviceBuffer d_tokens, d_positions, d_sequences, d_slots;
     DeviceBuffer d_h;           // [max_t][hc][H] F32
+    // --interleave-prompts: the paused prompt's residual streams and Engram rows (and valid
+    // flags) live outside the shared buffers that nested work rewrites.
+    DeviceBuffer pause_h, pause_engram_raw, pause_engram_valid;
     DeviceBuffer d_hc_scratch;  // ihc_mix_scratch
     DeviceBuffer d_pre, d_post; // [max_t][hc] F32
     DeviceBuffer d_norm_bf16;   // [max_t][H] BF16
@@ -569,7 +572,40 @@ struct Executor::Impl {
         }
         max_t     = static_cast<int>(std::max<std::uint32_t>(options.prefill_chunk,
                                                              options.sequences));
-        if (model.expert_residency() != ExpertResidency::Device && options.prefill_chunk > 64) {
+        if (options.interleave_prompts) {
+            if (device.size() != 1) {
+                throw std::invalid_argument(
+                    "Hy4-Flash: --interleave-prompts pauses prompt steps on one device");
+            }
+            if (model.expert_residency() == ExpertResidency::Device) {
+                throw std::invalid_argument(
+                    "Hy4-Flash: --interleave-prompts requires --expert-residency host or disk");
+            }
+            if (options.expert_cache_bytes) {
+                throw std::invalid_argument(
+                    "Hy4-Flash: --interleave-prompts needs an elastic expert cache, not "
+                    "--expert-cache-mib");
+            }
+            if (options.kv_page_budget_bytes != 0) {
+                throw std::invalid_argument(
+                    "Hy4-Flash: --interleave-prompts cannot use --kv-page-budget");
+            }
+            if (options.dfly2) {
+                throw std::invalid_argument(
+                    "Hy4-Flash: --interleave-prompts supports --spec none or context lookup, not "
+                    "the DFly2 drafter");
+            }
+            if (options.sequences < 2) {
+                throw std::invalid_argument(
+                    "Hy4-Flash: --interleave-prompts requires --max-concurrency at least 2");
+            }
+            if (options.prefill_chunk < Executor::kLendTokens) {
+                throw std::invalid_argument(
+                    "Hy4-Flash: --interleave-prompts needs a prompt chunk of at least 512 tokens");
+            }
+        }
+        if (!options.interleave_prompts &&
+            model.expert_residency() != ExpertResidency::Device && options.prefill_chunk > 64) {
             span_capacity = std::uint32_t(std::min<std::uint64_t>(
                 options.max_context, std::uint64_t(kSpanChunks) * options.prefill_chunk));
             if (span_capacity <= options.prefill_chunk) { span_capacity = 0; }
@@ -864,6 +900,14 @@ struct Executor::Impl {
         d_sequences   = alloc(std::size_t(max_t) * 4);
         d_slots       = alloc(std::size_t(max_t) * 4);
         d_h           = alloc(std::size_t(max_t) * cfg.hc_mult * H * 4);
+        if (options.interleave_prompts) {
+            pause_h = alloc(std::size_t(max_t) * cfg.hc_mult * H * 4);
+            if (engram_reader && hasher) {
+                const std::size_t rows = std::size_t(max_t) * hasher->rows_per_token();
+                pause_engram_raw   = alloc(rows * engram_row_bytes);
+                pause_engram_valid = alloc(std::size_t(max_t));
+            }
+        }
         d_hc_scratch  = alloc(kernels::ihc_mix_scratch_floats(max_t, int(cfg.hc_mult)) * 4);
         d_pre         = alloc(std::size_t(max_t) * cfg.hc_mult * 4);
         d_post        = alloc(std::size_t(max_t) * cfg.hc_mult * 4);
@@ -1855,13 +1899,44 @@ struct Executor::Impl {
         const std::uint8_t* engram_valid = nullptr;
     };
 
-    // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*)
+    // Re-uploads a paused prompt's tokens, positions and rotary axes after nested work ran on the
+    // same executor. The paused prompt's residual streams and Engram rows live in pause buffers.
+    void restage_prompt(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                        std::uint32_t pos0) {
+        staged->synchronize();
+        const int T = int(tokens.size());
+        auto* h_tok = static_cast<std::int32_t*>(h_meta->data());
+        auto* h_pos = h_tok + max_t;
+        std::memcpy(h_tok, tokens.data(), std::size_t(T) * 4);
+        for (int i = 0; i < T; ++i) { h_pos[i] = int(pos0) + i; }
+        check_cuda(cudaMemcpyAsync(d_tokens.p, h_tok, std::size_t(T) * 4,
+                                   cudaMemcpyHostToDevice, stream),
+                   "restage tokens");
+        check_cuda(cudaMemcpyAsync(d_positions.p, h_pos, std::size_t(T) * 4,
+                                   cudaMemcpyHostToDevice, stream),
+                   "restage pos");
+        if (tower) {
+            std::uint32_t seq_arr[1] = {sequence};
+            stage_axes(seq_arr, h_pos, T, h_axes.get(), d_axes.p);
+        }
+        staged->record(stream);
+    }
+
+    // Core forward body (runs on already-uploaded d_tokens, d_positions, d_sequences, d_engram_*).
+    // With `between` (a paused prompt), the rows and Engram buffers are the dedicated pause
+    // buffers, and tokens/positions/axes are restaged after each pause.
     void execute_body(int T, int single_seq, bool multi_seq, int logit_rows,
                       const std::int32_t* slots_override, bool is_prefill, int logit_dst_row = 0,
-                      int first_position = -1) {
+                      int first_position = -1, const Between* between = nullptr,
+                      float* h_override = nullptr, const std::uint8_t* engram_override = nullptr,
+                      const std::uint8_t* valid_override = nullptr,
+                      std::span<const std::int32_t> restage_tokens = {},
+                      std::uint32_t restage_pos0 = 0) {
+        const bool paused = between != nullptr;
+        const bool engram = engram_reader != nullptr && hasher != nullptr;
         const BlockRows rows{
             .tokens         = T,
-            .h              = static_cast<float*>(d_h.p),
+            .h              = paused ? h_override : static_cast<float*>(d_h.p),
             .positions      = static_cast<const std::int32_t*>(d_positions.p),
             .axes           = {static_cast<const std::int32_t*>(d_axes.p), T},
             .sequences      = multi_seq ? static_cast<const std::int32_t*>(d_sequences.p) : nullptr,
@@ -1870,11 +1945,29 @@ struct Executor::Impl {
             .first_position = first_position,
             .prompt         = is_prefill,
             .drafted_after  = logit_rows == 0 ? 0 : is_prefill ? 1 : T,
-            .engram         = static_cast<const std::uint8_t*>(d_engram_raw.p),
+            .engram         = paused && engram ? engram_override
+                                              : static_cast<const std::uint8_t*>(d_engram_raw.p),
             .engram_tokens  = std::size_t(T),
-            .engram_valid   = static_cast<const std::uint8_t*>(d_engram_valid.p)};
+            .engram_valid   = paused && engram ? valid_override
+                                              : static_cast<const std::uint8_t*>(d_engram_valid.p)};
         embed(static_cast<const std::int32_t*>(d_tokens.p), T, rows.h);
-        for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) { run_block(il, rows); }
+        const std::size_t pause_blocks = cfg.num_hidden_layers > 1 ? cfg.num_hidden_layers - 1 : 0;
+        const double pause_share = pause_blocks != 0 ? 1.0 / double(pause_blocks) : 0.0;
+        double paused_share      = 0.0;
+        for (std::uint32_t il = 0; il < cfg.num_hidden_layers; ++il) {
+            run_block(il, rows);
+            if (paused && il + 1 < cfg.num_hidden_layers) {
+                const double share =
+                    il + 1 == pause_blocks ? 1.0 - paused_share : pause_share;
+                paused_share += share;
+                (*between)(share);
+                settle_graph();
+                if (!restage_tokens.empty()) {
+                    restage_prompt(static_cast<std::uint32_t>(rows.sequence), restage_tokens,
+                                   restage_pos0);
+                }
+            }
+        }
         if (logit_rows > 0) { head(rows.h, T, logit_rows, logit_dst_row); }
     }
 
@@ -2668,8 +2761,14 @@ struct Executor::Impl {
 
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, int logit_dst_row,
-                      std::span<const ImageRows> images = {}) {
+                      std::span<const ImageRows> images = {},
+                      const Between* between = nullptr) {
         if (tokens.empty()) { return; }
+        if (between != nullptr && tokens.size() > options.prefill_chunk) {
+            throw std::invalid_argument(
+                "Hy4-Flash forward: a prompt span cannot pause between the layers of a prompt "
+                "step");
+        }
         if (tokens.size() > options.prefill_chunk && tokens.size() <= span_tokens &&
             logit_dst_row == 0) {
             forward_span(sequence, tokens, logit_rows, {}, images);
@@ -2688,6 +2787,11 @@ struct Executor::Impl {
         const StepImages call_images(*this, images, tokens.size());
         back(sequence, pos0 + std::uint32_t(tokens.size()));
         const int T = int(tokens.size());
+        const Between* pause =
+            between != nullptr && options.interleave_prompts && images.empty() &&
+                    T >= int(Executor::kLendTokens)
+                ? between
+                : nullptr;
         staged->synchronize();
         auto* h_tok = static_cast<std::int32_t*>(h_meta->data());
         auto* h_pos = h_tok + max_t;
@@ -2703,8 +2807,27 @@ struct Executor::Impl {
         stage_axes(seq_arr, h_pos, T, h_axes.get(), d_axes.p);
         prepare_engram(seq_arr, tokens, true);
         staged->record(stream);
-        execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row,
-                     int(pos0));
+        if (pause != nullptr) {
+            const bool engram = engram_reader != nullptr && hasher != nullptr;
+            if (engram) {
+                const std::size_t bytes =
+                    std::size_t(T) * hasher->rows_per_token() * engram_row_bytes;
+                check_cuda(cudaMemcpyAsync(pause_engram_raw.p, d_engram_raw.p, bytes,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "pause engram rows");
+                check_cuda(cudaMemcpyAsync(pause_engram_valid.p, d_engram_valid.p, std::size_t(T),
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "pause engram valid");
+            }
+            execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row,
+                         int(pos0), pause, static_cast<float*>(pause_h.p),
+                         engram ? static_cast<const std::uint8_t*>(pause_engram_raw.p) : nullptr,
+                         engram ? static_cast<const std::uint8_t*>(pause_engram_valid.p) : nullptr,
+                         tokens, pos0);
+        } else {
+            execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row,
+                         int(pos0));
+        }
         positions[sequence]     = pos0 + std::uint32_t(T);
         rewind_floors[sequence] = positions[sequence];
         keep_state(sequence, 0, int(logit_rows) - 1);
@@ -3519,9 +3642,20 @@ void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> token
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const ImageRows> images,
-                       std::uint32_t) {
-    impl_->forward_into(sequence, tokens, logit_rows, 0, images);
+                       std::uint32_t, const Between* between) {
+    impl_->forward_into(sequence, tokens, logit_rows, 0, images, between);
 }
+
+std::uint32_t Executor::kept_tokens() const {
+    return std::min<std::uint32_t>(impl_->options.prefill_chunk, 2048);
+}
+
+std::size_t Executor::back_bytes(std::uint32_t, std::uint32_t) const {
+    // Fixed KV caches (no growing caches), so no bytes need mapping at a pause boundary.
+    return 0;
+}
+
+bool Executor::can_map(std::size_t) const { return true; }
 
 bool Executor::vision() const noexcept { return impl_->tower != nullptr; }
 

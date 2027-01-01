@@ -159,11 +159,16 @@ EngineOptions with_family_vision(EngineOptions options) {
 }
 
 // The shared scheduler pauses a prompt step between its layers only where the family's executor
-// pauses there (Executor::Between). So far Mistral 5 does.
+// pauses there (Executor::Between). So far Mistral 5, Flint, Gemma 4, Inkling 2 and Hy4-Flash do.
 EngineOptions with_family_scheduling(EngineOptions options) {
-    if (options.interleave_prompts && !runtime::is_mistral5_artifact(options.artifact_path)) {
+    if (options.interleave_prompts && !runtime::is_mistral5_artifact(options.artifact_path) &&
+        !runtime::is_gemma4_artifact(options.artifact_path) &&
+        !runtime::is_flint_artifact(options.artifact_path) &&
+        !runtime::is_inkling2_artifact(options.artifact_path) &&
+        !runtime::is_hy4_flash_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--interleave-prompts: only Mistral 5 pauses between the layers of a prompt step");
+            "--interleave-prompts: only Mistral 5, Flint, Gemma 4, Inkling 2 and Hy4-Flash pause "
+            "between the layers of a prompt step");
     }
     return options;
 }

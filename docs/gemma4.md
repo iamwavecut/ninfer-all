@@ -253,6 +253,13 @@ ninfer-serve models/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer --model-id 
   --max-context 40960 --max-concurrency 4 --spec mtp --draft-tokens 6 --draft-min-p 0.9 --vision
 ```
 
+With `--interleave-prompts`, a routed-expert Gemma 4 (26B-A4B) on one device beside an elastic
+host/disk expert cache pauses its prompt steps between layers so the other requests can run there.
+It needs `--max-concurrency` at least 2 and supports `--spec mtp` or `--spec none`; dense Gemma 4
+(31B), masked-block drafters, `--expert-residency device`, fixed `--expert-cache-mib`,
+`--kv-page-budget`, shared context and multi-device runs are refused at startup. Prompt spans stay
+off while the option is on.
+
 Past the native 262,144 positions `--rope-yarn` (or a fixed `--rope-yarn-factor F`, `1..4`) rotates
 the five full-attention blocks, the assistant's included, with YaRN at factor `--max-context` /
 262,144, as it does for the Qwen families: their proportional RoPE schedule takes YaRN's

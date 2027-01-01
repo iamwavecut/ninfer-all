@@ -332,6 +332,10 @@ struct Executor::Impl {
     DeviceBuffer logits_bf16;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
+    // --interleave-prompts: a prompt step's residual (FP32) and normalized (BF16) rows live
+    // outside `workspace`, whose nested uses reset it between layers.
+    DeviceBuffer pause_h, pause_rows;
+    std::size_t pause_bytes = 0;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     // Decode graphs by row count, verification graphs (which leave the anchors alone) by 16 + rows.
@@ -384,11 +388,59 @@ struct Executor::Impl {
         const int device_id = device.rank(0).device;
         growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
                   !options.kv_page_budget_bytes && vmm::granularity(device_id) != 0;
+        if (options.interleave_prompts) {
+            if (device.size() != 1) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts runs on one device");
+            }
+            if (!config.moe) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts requires a routed-expert (MoE) artifact; "
+                    "dense Gemma 4 does not pause between layers");
+            }
+            if (model.expert_residency() == ExpertResidency::Device) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts requires --expert-residency host or disk");
+            }
+            if (options.expert_cache_bytes) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts needs an elastic expert cache, not "
+                    "--expert-cache-mib");
+            }
+            if (options.kv_page_budget_bytes != 0) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts cannot use --kv-page-budget");
+            }
+            if (options.dspine) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts supports its assistant (--spec mtp) or "
+                    "--spec none, not a masked-block drafter");
+            }
+            if (options.share_context) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts cannot share context across sequences; "
+                    "lower --max-concurrency or --max-context");
+            }
+            if (options.sequences < 2) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts requires --max-concurrency at least 2");
+            }
+            if (!growing) {
+                throw std::invalid_argument(
+                    "Gemma 4: --interleave-prompts needs host or disk experts beside an elastic "
+                    "expert cache");
+            }
+        }
         hidden      = int(config.hidden_size);
         query_heads = int(config.num_attention_heads);
         vocab       = int(config.vocab_size);
         eps         = config.rms_norm_eps;
         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
+        if (options.interleave_prompts &&
+            options.prefill_chunk < Executor::kLendTokens) {
+            throw std::invalid_argument(
+                "Gemma 4: --interleave-prompts needs a prompt chunk of at least 512 tokens");
+        }
         if (!model.expert_banks().empty() && !options.dspine &&
             options.prefill_chunk > std::uint32_t(gguf::kMaxVectorColumns)) {
             span_capacity = std::uint32_t(std::min<std::uint64_t>(
@@ -847,10 +899,16 @@ struct Executor::Impl {
             kv_bytes = kv_fixed;
         }
         kv_backed = kv_fixed;
-        span_tokens     = plan_span();
+        span_tokens     = options.interleave_prompts ? 0 : plan_span();
         span_borrow     = growing && span_tokens != 0;
-        workspace_bytes = plan_workspace() +
-                          (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
+        const std::size_t arena_bytes =
+            plan_workspace() +
+            (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
+        pause_bytes = options.interleave_prompts
+                          ? std::size_t(options.prefill_chunk) * hidden * 4 +
+                                std::size_t(options.prefill_chunk) * hidden * 2
+                          : 0;
+        workspace_bytes = arena_bytes + pause_bytes;
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -867,7 +925,11 @@ struct Executor::Impl {
                     " MiB free after the caches; lower --max-concurrency or --max-context");
             }
         }
-        workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
+        workspace = std::make_unique<WorkspaceArena>(arena_bytes);
+        if (options.interleave_prompts) {
+            pause_h    = DeviceBuffer(std::size_t(options.prefill_chunk) * hidden * 4);
+            pause_rows = DeviceBuffer(std::size_t(options.prefill_chunk) * hidden * 2);
+        }
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
         plan_guess();
@@ -1155,6 +1217,30 @@ struct Executor::Impl {
             }
         }
         count_backed();
+    }
+
+    // The KV granules back(sequence, end) would map, counted without mapping anything.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const {
+        if (pages || !growing) { return 0; }
+        if (sequence >= options.sequences) {
+            throw std::out_of_range("gemma4 back_bytes: invalid sequence");
+        }
+        if (end > options.max_context) { return SIZE_MAX; }
+        const auto positions =
+            std::min<std::uint32_t>(options.max_context,
+                                    std::uint32_t(round_up(end, 256)));
+        std::size_t need = 0;
+        for (const KvArea* area : sequence_areas) {
+            need += missing(*area, sequence, positions);
+        }
+        return need;
+    }
+
+    // Whether the device has room now for `bytes` of attention caches, keeping the launch reserve
+    // free.
+    [[nodiscard]] bool can_map(std::size_t bytes) const {
+        if (pages || !growing) { return true; }
+        return loan_fits(bytes, launch_reserve());
     }
 
     // A reset sequence's rows go back to the device, the prompt scratch to what the longest
@@ -2604,9 +2690,14 @@ struct Executor::Impl {
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
                  std::span<const std::uint32_t> branches = {}, std::uint32_t state_at = 0,
-                 runtime::VisionEmbeddingCache* media_cache = nullptr) {
+                 runtime::VisionEmbeddingCache* media_cache = nullptr,
+                 const Between* between = nullptr) {
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && media.empty() && branches.empty()) {
+            if (between != nullptr) {
+                throw std::invalid_argument(
+                    "gemma4 forward: a prompt span cannot pause between layers");
+            }
             forward_span(sequence, tokens, logit_rows);
             return;
         }
@@ -2630,7 +2721,7 @@ struct Executor::Impl {
                                                 .t          = t,
                                                 .logit_rows = int(logit_rows),
                                                 .state_at   = state_at}};
-        pass(pieces, tokens, media, branches, media_cache);
+        pass(pieces, tokens, media, branches, media_cache, between);
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -2656,7 +2747,7 @@ struct Executor::Impl {
         if (tokens.size() > options.prefill_chunk) {
             throw std::invalid_argument("gemma4 forward_pieces: more tokens than a prompt chunk");
         }
-        pass(pieces, tokens, {}, {});
+        pass(pieces, tokens, {}, {}, nullptr, nullptr);
     }
 
     // A prompt span of several chunks, block by block (prompt_step()): every chunk passes a block
@@ -3053,13 +3144,19 @@ struct Executor::Impl {
     // attention of each piece over its own sequence. Media and branches come with one piece.
     void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
               std::span<const ChunkMedia> media, std::span<const std::uint32_t> branches,
-              runtime::VisionEmbeddingCache* media_cache = nullptr) {
+              runtime::VisionEmbeddingCache* media_cache = nullptr,
+              const Between* between = nullptr) {
         const int t          = int(tokens.size());
         const bool branching = !branches.empty();
         const bool several   = pieces.size() > 1;
         // No logits: a full last block only writes its keys and values (Executor::forward).
         const bool kv_only = std::all_of(pieces.begin(), pieces.end(),
                                          [](const PassPiece& pc) { return pc.logit_rows == 0; });
+        const Between* pause =
+            between != nullptr && options.interleave_prompts && media.empty() && !branching &&
+                    !several && t >= int(Executor::kLendTokens)
+                ? between
+                : nullptr;
         for (const PassPiece& pc : pieces) {
             if (pc.first + std::uint32_t(pc.t) > options.max_context) {
                 throw std::invalid_argument("gemma4 forward: context capacity exceeded");
@@ -3118,7 +3215,9 @@ struct Executor::Impl {
         const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
         workspace->reset();
         auto scope = workspace->scope();
-        auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+        float* h   = pause ? static_cast<float*>(pause_h.p)
+                           : static_cast<float*>(
+                                 workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
         embed(t, h);
         media_timed = !media.empty();
         if (media_timed) {
@@ -3131,8 +3230,6 @@ struct Executor::Impl {
         // unit's soft tokens see each other in the sliding ring.
         const bool bidirectional = !media.empty() && model.vision_config()->bidirectional_attention;
         const int window         = int(config.sliding_window);
-        auto* mask_ring = static_cast<__half*>(
-            workspace->alloc_bytes(std::size_t(t) * prefill_ring * 2).data);
         auto* mask_full = static_cast<__half*>(this->mask_full.p);
         std::size_t mask_at = 0;
         int widest          = 0;
@@ -3141,19 +3238,32 @@ struct Executor::Impl {
             pc.mask_at    = mask_at;
             mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
             widest = std::max(widest, pc.t);
-            kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t, prefill_ring,
-                                int(pc.first), prefill_ring, window, stream,
-                                bidirectional ? static_cast<const std::int32_t*>(d_blocks.p)
-                                              : nullptr,
-                                d_branch_starts);
-            kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
-                                stream, nullptr, d_branch_starts);
         }
-        const Windows windows = attention_windows(pieces, t, mask_ring, mask_full);
+        __half* mask_ring = nullptr;
+        Windows windows{};
+        const auto build_masks = [&]() {
+            mask_ring = static_cast<__half*>(
+                workspace->alloc_bytes(std::size_t(t) * prefill_ring * 2).data);
+            for (const PassPiece& pc : pieces) {
+                kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t,
+                                    prefill_ring, int(pc.first), prefill_ring, window, stream,
+                                    bidirectional ? static_cast<const std::int32_t*>(d_blocks.p)
+                                                  : nullptr,
+                                    d_branch_starts);
+                kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0,
+                                    0, stream, nullptr, d_branch_starts);
+            }
+            windows = attention_windows(pieces, t, mask_ring, mask_full);
+        };
+        build_masks();
         // Each block's normalized input rows; after the last block, the final-normed rows (q8_1
         // for a vector-width chunk).
         const bool q8 = q8_rows(t);
-        Tensor x      = workspace->alloc(DType::BF16, {hidden, t});
+        if (pause && q8) {
+            throw std::logic_error("gemma4: an interleaved prompt chunk cannot be vector width");
+        }
+        Tensor x = pause ? Tensor(pause_rows.p, DType::BF16, {hidden, t})
+                         : workspace->alloc(DType::BF16, {hidden, t});
         Q8Act xq;
         if (q8) { xq = alloc_q8(hidden, t); }
         kernels::rms_norm(h, layers.front().input_norm, hidden, t, eps,
@@ -3169,10 +3279,25 @@ struct Executor::Impl {
         };
         const int spine_row =
             !spine || branching ? t : pieces.front().row + spine_from(pieces.front());
+        const std::size_t pause_layers = layers.size() > 1 ? layers.size() - 1 : 0;
+        const double pause_share = pause_layers != 0 ? 1.0 / double(pause_layers) : 0.0;
+        double paused_share      = 0.0;
         for (std::size_t li = 0; li < layers.size(); ++li) {
             if (!run_block(li, pieces, t, h, x, xq, q8, mask_ring, mask_full, windows, widest, d_pos,
                            kv_only, branching, several, spine_row)) {
                 break;
+            }
+            if (pause != nullptr && li + 1 < layers.size()) {
+                const double share = li + 1 == pause_layers ? 1.0 - paused_share : pause_share;
+                paused_share += share;
+                (*pause)(share);
+                prompt_pass = true;
+                // Nested work may have reset the workspace, overwritten the staging arrays and
+                // rebuilt the shared masks and chunk areas. This prompt's own rows live in
+                // pause_h/pause_rows; restore its positions and masks before the next layer.
+                stage(tokens, pos, {}, {}, blocks, unit_rows, slots, starts);
+                workspace->reset();
+                build_masks();
             }
         }
         if (spine_row < t) {
@@ -4433,9 +4558,20 @@ std::string Executor::expert_cpu_description() const {
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const ChunkMedia> media,
-                       std::uint32_t state_at, runtime::VisionEmbeddingCache* media_cache) {
-    impl_->forward(sequence, tokens, logit_rows, media, {}, state_at, media_cache);
+                       std::uint32_t state_at, runtime::VisionEmbeddingCache* media_cache,
+                       const Between* between) {
+    impl_->forward(sequence, tokens, logit_rows, media, {}, state_at, media_cache, between);
 }
+
+std::uint32_t Executor::kept_tokens() const {
+    return std::min<std::uint32_t>(impl_->options.prefill_chunk, 2048);
+}
+
+std::size_t Executor::back_bytes(std::uint32_t sequence, std::uint32_t end) const {
+    return impl_->back_bytes(sequence, end);
+}
+
+bool Executor::can_map(std::size_t bytes) const { return impl_->can_map(bytes); }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                                 std::span<const std::uint32_t> lengths) {

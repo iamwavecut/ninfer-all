@@ -65,6 +65,28 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument("Gemma 4 sizes its own prefill steps; --prefill-stall-budget-ms "
                                     "applies to Qwen3.5-family models");
     }
+    if (options.interleave_prompts) {
+        if (options.tensor_parallel || device.size() != 1) {
+            throw std::invalid_argument("Gemma 4: --interleave-prompts runs on one device");
+        }
+        if (options.kv_page_budget_mib != 0) {
+            throw std::invalid_argument(
+                "Gemma 4: --interleave-prompts cannot use --kv-page-budget");
+        }
+        if (options.expert_residency == ExpertResidency::Device) {
+            throw std::invalid_argument(
+                "Gemma 4: --interleave-prompts requires --expert-residency host or disk");
+        }
+        if (options.expert_cache_bytes) {
+            throw std::invalid_argument(
+                "Gemma 4: --interleave-prompts needs an elastic expert cache, not "
+                "--expert-cache-mib");
+        }
+        if (options.max_concurrency == 1) {
+            throw std::invalid_argument(
+                "Gemma 4: --interleave-prompts requires --max-concurrency at least 2");
+        }
+    }
     // The vision tower on the device or, with --vision-residency cpu, on CPU threads; its soft
     // tokens per image or video frame are bounded by --vision-max-merged (Gemma's budgets 70 to
     // 1120).
@@ -103,6 +125,11 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument("Gemma 4 drafts with its assistant (--spec mtp), a DSpine "
                                     "drafter (--spec dspine --draft-model) or the artifact's "
                                     "DFlash or DSpark drafter (--spec dflash, --spec dspark)");
+    }
+    if (options.interleave_prompts && block) {
+        throw std::invalid_argument(
+            "Gemma 4: --interleave-prompts supports its assistant (--spec mtp) or --spec none, "
+            "not a masked-block drafter");
     }
     if ((mtp || block) && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument(std::string("Gemma 4: --spec ") + spec +
@@ -159,6 +186,15 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
+    if (options.interleave_prompts) {
+        const auto text_config = models::gemma4::parse_text_config(
+            reader.directory().component("text").config);
+        if (!text_config.moe) {
+            throw std::invalid_argument(
+                "Gemma 4: --interleave-prompts requires a routed-expert (MoE) artifact; dense "
+                "Gemma 4 does not pause between layers");
+        }
+    }
     const auto cache_rates = install_device_route_profile_for(
         options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
@@ -259,6 +295,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
     executor.expert_map         = hybrid.map;
     executor.sampled_drafts     = options.gumbel_sampling;
+    executor.interleave_prompts = options.interleave_prompts;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // for the full-attention blocks, the assistant's included; linear position interpolation is
     // refused. Google publishes no extension of this model's 262,144-token window, so YaRN here is
@@ -307,6 +344,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
             } catch (const models::gemma4::InsufficientMemory& error) {
                 if (chunk != 512) { continue; }
                 if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
+                    options.interleave_prompts ||
                     model->expert_banks().empty() || executor.expert_cache_bytes ||
                     executor.kv_page_budget_bytes) {
                     throw;
@@ -519,7 +557,8 @@ double Gemma4Instance::forward_units(std::uint32_t slot,
                                      const models::qwen3_5::PreparedPromptData& prompt,
                                      std::uint32_t begin, std::span<const TokenId> chunk,
                                      std::uint32_t logit_rows, std::uint32_t state_at,
-                                     const models::qwen3_5::VisionEmbeddings& kept) {
+                                     const models::qwen3_5::VisionEmbeddings& kept,
+                                     const models::gemma4::Executor::Between* between) {
     const std::size_t end = begin + chunk.size();
     double encoding       = 0.0;
     std::vector<models::gemma4::ChunkMedia> media;
@@ -590,7 +629,7 @@ double Gemma4Instance::forward_units(std::uint32_t slot,
         }
         flush();
     }
-    executor->forward(slot, chunk, logit_rows, media, state_at, kept.cache);
+    executor->forward(slot, chunk, logit_rows, media, state_at, kept.cache, between);
     if (std::any_of(media.begin(), media.end(),
                     [](const auto& item) { return item.embeddings.empty(); })) {
         encoding += executor->last_media_seconds();

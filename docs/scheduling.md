@@ -197,11 +197,21 @@ arrival order ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/doc
 ### Interleaving a long prompt
 
 `ninfer-serve --interleave-prompts` (off by default) lets a prompt step pause between its layers
-so that the other requests run there, instead of waiting out the whole step. So far Mistral 5
-pauses: on one device, beside an elastic expert cache (`--expert-residency host` or `disk`
-without a fixed `--expert-cache-mib`) on a device whose driver maps virtual memory (VMM). Startup
+so that the other requests run there, instead of waiting out the whole step. Mistral 5, Flint,
+Gemma 4, Inkling 2 and Hy4-Flash pause: Mistral 5 on one device beside an elastic expert cache
+(`--expert-residency host` or `disk` without a fixed `--expert-cache-mib`) on a device whose driver
+maps virtual memory (VMM); Flint, Gemma 4's routed-expert artifacts (26B-A4B), Inkling 2 and
+Hy4-Flash on the same terms. Flint accepts `--spec none` or context lookup (`--lookup-ngram`);
+Gemma 4 accepts its assistant (`--spec mtp`) or `--spec none`, and dense Gemma 4 (31B) refuses;
+Inkling 2 accepts `--spec none` or context lookup and refuses its drafters (DSpark, DSpine, DFlash2,
+EAGLE-3) and LoopCD; Hy4-Flash accepts `--spec none` or context lookup and refuses DFly2. Startup
 refuses the option for the other families, for pipeline stages and for `--tensor-parallel`, for
-`--kv-page-budget` and for sealed KV (`--kv-dtype sk4v4`, `sk4v2` or `sk2v2`).
+`--kv-page-budget` and for sealed KV (`--kv-dtype sk4v4`, `sk4v2` or `sk2v2`); Flint also refuses
+the DSpine drafter, shared context and `--max-concurrency 1`; Gemma 4 also refuses masked-block
+drafters, shared context and `--max-concurrency 1`; Inkling 2 also refuses drafters, LoopCD, shared
+context and `--max-concurrency 1`; Hy4-Flash also refuses DFly2, device experts, fixed expert
+caches and `--max-concurrency 1`. All run prompt steps in single chunks while the option is on,
+Inkling 2 pauses between its main visits, and image prompts do not pause on Inkling 2 or Hy4-Flash.
 
 A step of 512 tokens or more pauses while another request is generating; alone, only a step wider
 than the `min(--prefill-chunk, 2,048)` tokens whose workspace stays reserved for decoding pauses.
@@ -209,9 +219,10 @@ Between two layers the scheduler admits a waiting request when the memory left b
 step can hold its first KV grant, advances the shortest waiting plain-text prompt (at most 8,192
 tokens left) by up to `min(--prefill-chunk, 2,048)` tokens, and runs the decode rounds the layers
 so far have earned; a prompt step that pauses therefore runs alone instead of in a shared prompt
-pass. The paused step keeps its borrowed rows and workspace and sets them aside for the work
-between its layers, which uses the workspace kept reserved for decoding; its input and position
-state are put back before its head. A step that takes an image, or that cannot borrow its memory,
+pass. Mistral 5 keeps its borrowed rows and workspace and sets them aside for the work between its
+layers, which uses the workspace kept reserved for decoding; Gemma 4 keeps its paused prompt rows in
+dedicated buffers and rebuilds its masks and staging after the intervening work. A paused step's
+input and position state are put back before its head. A step that takes an image, or that cannot borrow its memory,
 runs through without pausing, and pays the decode rounds it skipped later, one per loop
 iteration. With the option off nothing changes.
 
@@ -230,6 +241,41 @@ With the option on, the long reply matched the run without company in all three 
 short replies matched the stock ones. The long prompt finished 5.8 s later for the three short
 chats (28.6 against 22.8 s). A long prompt that arrived while another request was already decoding
 also got the alone reply.
+
+On the same RTX 3090, Gemma 4 26B-A4B Q4_0 (`--max-context 32768 --max-concurrency 2
+--expert-residency host`, fresh server per arm), a 19,446-token prompt arrived while a chat capped
+at 300 tokens was already decoding. With `--spec none`, the longest gap between the chat's streamed
+tokens fell from 326 ms without interleaving to 38 ms with it; the chat took 3.90 vs 4.04 s and the
+long prompt's first token came at 4.06 vs 4.08 s. With `--spec mtp --draft-tokens 2 --kv-dtype int8`,
+the longest gap fell from 237 ms to 26 ms (chat 1.67 vs 1.86 s, long first token 3.50 vs 3.52 s),
+and the long reply matched the alone run. Gemma 4's 2,048-token steps already let a short chat in
+between steps when the option is off; the flag's pause path smooths an active decoder's stream when
+a long prompt arrives.
+
+On the same card, Flint 39.8B-A2.5B UD-Q4_K_XL (`--max-context 32768 --max-concurrency 2
+--expert-residency host`), a 14.5k-token prompt arrived while a 300-token chat was already decoding.
+With `--spec none`, the chat's longest token gap fell from 1.96 s without interleaving to 0.15 s
+with it (chat 3.86 vs 3.99 s, long first token 3.34 vs 3.47 s). With default context-lookup
+drafting, the gap fell from 1.93 s to 0.15 s (chat 3.81 vs 3.97 s, long first token 3.31 vs 3.47 s);
+the long reply matched the alone run in both. Flint's short-chat-only arms are not a parity check:
+concurrent prompt rows change its rounding, so the harness uses `--busy-only` there too.
+
+On the same card, Inkling 2 Mini UD-Q8_K_XL (`--max-context 32768 --max-concurrency 2
+--expert-residency host --spec none`), a 16,115-token prompt arrived while a 300-token chat was
+already decoding. The chat's longest token gap fell from 0.604 s without interleaving to 0.096 s
+with it (chat 8.11 vs 8.08 s, long first token 7.74 vs 7.74 s). With `--lookup-ngram 8`, the gap
+fell from 0.607 s to 0.096 s (chat 7.18 vs 7.36 s, long first token 7.69 vs 7.66 s); the long reply
+matched the alone run in both. The flag pauses between Inkling 2's 48 main visits; its short-chat
+arms also need `--busy-only` because concurrent prompts change its replies.
+
+On the same card, Hy4.1-flash OrbitQuant 2-bit (`--ngram-table <Engram> --max-context 32768
+--max-concurrency 2 --expert-residency host --spec none`), a 14,499-token prompt arrived while a
+300-token chat was already decoding. The chat's longest token gap fell from 9.42 s without
+interleaving to 0.73 s with it (chat 17.55 vs 22.69 s, long first token 15.3 vs 20.5 s); the long
+reply matched the alone run. With `--lookup-ngram 8`, the gap fell from 9.42 s to 0.75 s (chat 17.56
+vs 22.91 s, long 15.2 vs 20.5 s); the long wording differed by one word between the alone and busy
+arms even with interleaving off, so that arm's parity is model concurrency nondeterminism, not a
+pause failure. Hy4-Flash's default `--spec` choice (DFly2) is refused; pass `--spec none`.
 
 ### No waiting requests
 

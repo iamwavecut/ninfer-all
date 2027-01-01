@@ -11,8 +11,13 @@ short chats wait out the long read, as stock does. The long prompt may finish la
 option on, as it shares the engine with the short chats; by how much is reported.
 
 Starts and stops its own loopback servers. Arguments after -- go to them. Needs a model whose
-executor pauses between prompt layers (Mistral 5) beside an elastic expert cache
-(--expert-residency host or disk, without --expert-cache-mib).
+executor pauses between prompt layers (Mistral 5, Flint, Gemma 4, Inkling 2 or Hy4-Flash) beside an
+elastic expert cache (--expert-residency host or disk, without --expert-cache-mib).
+
+With --busy-only only the alone and busy arms run (the busy arm with the option off and on).
+Use it for Gemma 4 (whose 2,048-token steps already serve short chats between steps), Flint,
+Inkling 2 or Hy4-Flash (whose concurrent prompt passes change replies): their pause path is
+exercised by the busy arm.
 """
 
 import argparse
@@ -72,7 +77,7 @@ class Server:
                 raise SystemExit(f"port {self.args.port} is in use")
         command = [str(self.args.server.resolve()), str(self.args.artifact.resolve()),
                    "--host", "127.0.0.1", "--port", str(self.args.port), "--model-id", "interleave",
-                   "--max-concurrency", "2", "--max-context", "524288",
+                   "--max-concurrency", "2", "--max-context", str(self.args.max_context),
                    "--expert-residency", "host", *self.args.server_args, *options]
         path = self.args.output_dir / f"{name}-server.log"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,12 +107,14 @@ class Server:
     def ask(self, messages, limit, t0, first_event=None):
         """One streamed request at temperature 0: its first token, its total and its text."""
         body = {"model": "interleave", "messages": messages, "max_tokens": limit,
-                "temperature": 0, "stream": True}
+                "temperature": 0, "reasoning_effort": "none", "stream": True}
         request = urllib.request.Request(self.url + "/v1/chat/completions",
                                          data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
         sent = time.monotonic()
         first = None
+        last = None
+        max_gap = 0.0
         text = {"content": "", "reasoning_content": ""}
         with urllib.request.urlopen(request, timeout=900) as response:
             for raw in response:
@@ -120,16 +127,21 @@ class Server:
                     delta = choice.get("delta") or {}
                     # Reasoning comes first: the first token is the first of either kind.
                     if delta.get("content") or delta.get("reasoning_content"):
+                        now = time.monotonic()
                         if first is None:
-                            first = time.monotonic()
+                            first = now
                             if first_event is not None:
                                 first_event.set()
+                        elif last is not None:
+                            max_gap = max(max_gap, now - last)
+                        last = now
                         for key in text:
                             text[key] += delta.get(key) or ""
         end = time.monotonic()
         if first is None:
             raise RuntimeError("no tokens came back")
-        return {"at": round(sent - t0, 3), "ttft": first - sent, "total": end - sent, **text}
+        return {"at": round(sent - t0, 3), "ttft": first - sent, "max_gap": max_gap,
+                "total": end - sent, **text}
 
 
 def same(a, b):
@@ -187,7 +199,7 @@ def busy_arm(server, n, doc, options):
     def chat():
         try:
             got["chat"] = server.ask(
-                [{"role": "user", "content": "List ten household objects, one per line."}],
+                [{"role": "user", "content": "List one hundred household objects, one per line."}],
                 300, t0, first_event=first)
         except Exception as error:  # noqa: BLE001 - reported below
             errors.append(f"chat: {type(error).__name__}: {error}")
@@ -225,7 +237,11 @@ def main():
     parser.add_argument("--artifact", type=pathlib.Path, required=True)
     parser.add_argument("--output-dir", type=pathlib.Path, required=True)
     parser.add_argument("--rounds", type=int, default=1, help="rounds of the three arms")
+    parser.add_argument("--busy-only", action="store_true",
+                        help="run only the alone and busy (option off/on) arms, for a model that "
+                             "pauses only while another request is decoding")
     parser.add_argument("--port", type=int, default=18083)
+    parser.add_argument("--max-context", type=int, default=524288)
     parser.add_argument("--doc-chars", type=int, default=310000)
     parser.add_argument("--start-seconds", type=int, default=600)
     parser.add_argument("--seed", default=str(int(time.time())))
@@ -236,14 +252,36 @@ def main():
     for n in range(args.rounds):
         doc = f"[round {n} {args.seed}]\n" + document(args.doc_chars, f"{args.seed} {n}")
         alone = arm(server, "alone", n, doc, ())
+        if args.busy_only:
+            busy_off = busy_arm(server, n, doc, ())
+            busy = busy_arm(server, n, doc, ("--interleave-prompts",))
+            arms = {"alone": alone, "busy_off": busy_off, "busy": busy}
+            results["rounds"].append(arms)
+            (args.output_dir / "results.json").write_text(json.dumps(results, indent=1))
+            report.check(same(busy["long"], alone["long"]),
+                         f"round {n + 1}: the busy long reply with interleaving equals the one alone")
+            report.check(busy["long"]["at"] < busy["chat"]["at"] + busy["chat"]["total"],
+                         f"round {n + 1}: the long prompt arrived while the chat was still decoding "
+                         f"(chat ends at {busy['chat']['at'] + busy['chat']['total']:.2f} s, "
+                         f"long starts at {busy['long']['at']:.2f} s)")
+            report.check(busy["chat"]["max_gap"] < 0.35 * busy_off["chat"]["max_gap"] and
+                         busy["chat"]["total"] < 1.5 * busy_off["chat"]["total"],
+                         f"round {n + 1}: a long prompt arriving while another request decodes "
+                         f"keeps that request streaming: longest gap {busy['chat']['max_gap']:.3f} s "
+                         f"with interleaving vs {busy_off['chat']['max_gap']:.3f} s without it; "
+                         f"chat total {busy['chat']['total']:.2f} s vs "
+                         f"{busy_off['chat']['total']:.2f} s ({busy['long']['ttft']:.2f} s long)")
+            continue
         # Arrivals follow this model's prefill speed, so every chat arrives before the long prompt
         # can have finished reading on a faster card too.
         scale = max(2.0, alone["long"]["ttft"])
         short_at = tuple(round(scale * f, 2) for f in SHORT_FRACTIONS)
         off = arm(server, "off", n, doc, (), short_at)
         on = arm(server, "on", n, doc, ("--interleave-prompts",), short_at)
+        busy_off = busy_arm(server, n, doc, ())
         busy = busy_arm(server, n, doc, ("--interleave-prompts",))
-        arms = {"off": off, "on": on, "alone": alone, "busy": busy, "short_at": short_at}
+        arms = {"off": off, "on": on, "alone": alone, "busy": busy, "busy_off": busy_off,
+                "short_at": short_at}
         results["rounds"].append(arms)
         (args.output_dir / "results.json").write_text(json.dumps(results, indent=1))
         shorts_off = [off[f"short{i}"]["ttft"] for i in range(3)]
@@ -272,10 +310,14 @@ def main():
                      f"round {n + 1}: the short replies with interleaving equal the stock ones")
         report.check(same(busy["long"], alone["long"]) and
                      busy["long"]["at"] < busy["chat"]["at"] + busy["chat"]["total"] and
-                     busy["chat"]["total"] < 0.35 * busy["long"]["ttft"],
+                     busy["chat"]["max_gap"] < 0.35 * busy_off["chat"]["max_gap"] and
+                     busy["chat"]["total"] < 1.5 * busy_off["chat"]["total"],
                      f"round {n + 1}: a long prompt arriving while another request decodes gets "
-                     f"the same reply, and that request still finishes quickly "
-                     f"({busy['chat']['total']:.1f} s chat, {busy['long']['ttft']:.1f} s long)")
+                     f"the same reply, and that request still streams smoothly "
+                     f"(longest gap {busy['chat']['max_gap']:.3f} s vs "
+                     f"{busy_off['chat']['max_gap']:.3f} s without interleaving; chat total "
+                     f"{busy['chat']['total']:.2f} s vs {busy_off['chat']['total']:.2f} s, "
+                     f"{busy['long']['ttft']:.1f} s long)")
     print(f"{report.failures} failed", flush=True)
     return 1 if report.failures else 0
 

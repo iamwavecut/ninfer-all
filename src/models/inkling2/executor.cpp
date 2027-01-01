@@ -409,6 +409,10 @@ struct Executor::Impl {
     DeviceBuffer logits_bf16;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
+    // --interleave-prompts: a paused prompt call's cross-visit buffers live outside `workspace`,
+    // which nested work resets. One paused prompt at a time (the scheduler never nests pauses).
+    std::unique_ptr<WorkspaceArena> pause_call;
+    std::size_t pause_call_bytes = 0;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::map<std::uint32_t, GraphEntry> graphs;
@@ -484,6 +488,57 @@ struct Executor::Impl {
         }
         growing     = !paged && !model.expert_banks().empty() && !options.expert_cache_bytes &&
                       vmm::granularity(device_id) != 0;
+        if (options.interleave_prompts) {
+            if (device.size() != 1) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts pauses prompt steps on one device");
+            }
+            if (model.expert_banks().empty()) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts requires a routed-expert (MoE) artifact");
+            }
+            if (model.expert_residency() == ExpertResidency::Device) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts requires --expert-residency host or disk");
+            }
+            if (options.expert_cache_bytes) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts needs an elastic expert cache, not "
+                    "--expert-cache-mib");
+            }
+            if (paged) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts cannot use --kv-page-budget");
+            }
+            if (kvfmt.sealed()) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts refuses sealed KV (--kv-dtype sk4v4, sk4v2 "
+                    "or sk2v2)");
+            }
+            if (options.dspine || options.dspark || options.dflash2 || options.eagle3) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts supports --spec none or context lookup, not a "
+                    "drafter");
+            }
+            if (options.loop_cd_omega != 0.0F) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts does not support LoopCD (--loop-cd-omega)");
+            }
+            if (options.share_context) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts cannot share context across sequences; lower "
+                    "--max-concurrency or --max-context");
+            }
+            if (options.sequences < 2) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts requires --max-concurrency at least 2");
+            }
+            if (!growing) {
+                throw std::invalid_argument(
+                    "Inkling 2: --interleave-prompts needs host or disk experts beside an elastic "
+                    "expert cache");
+            }
+        }
         hidden      = int(config.hidden_size);
         query_heads = int(config.num_attention_heads);
         kv_heads    = int(config.num_key_value_heads);
@@ -499,6 +554,11 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 executor: drafts beyond the histories");
         }
         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
+        if (options.interleave_prompts &&
+            options.prefill_chunk < Executor::kLendTokens) {
+            throw std::invalid_argument(
+                "Inkling 2: --interleave-prompts needs a prompt chunk of at least 512 tokens");
+        }
         // A verification writes a round's drafts past the window before keeping only some, and
         // rewind() goes back as far as the histories allow (kR less the taps and the drafts): the
         // ring holds the window and kR slots beyond it, no more, since 40 visits keep one each.
@@ -805,11 +865,13 @@ struct Executor::Impl {
         kv_backed = kv_fixed;
         if (paged) { build_pool(); }
         if (options.image_cells > 0) { plan_vision(); }
-        span_tokens     = plan_span();
+        span_tokens     = options.interleave_prompts ? 0 : plan_span();
         span_borrow     = growing && span_tokens != 0;
-        workspace_bytes = plan_workspace() +
-                          (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
-        if (tower) { workspace_bytes = std::max(workspace_bytes, tower->workspace_bytes()); }
+        std::size_t arena_bytes = plan_workspace() +
+                                  (span_tokens != 0 && !span_borrow ? span_buffers(span_tokens) : 0);
+        if (tower) { arena_bytes = std::max(arena_bytes, tower->workspace_bytes()); }
+        pause_call_bytes = options.interleave_prompts ? call_bytes(int(options.prefill_chunk)) : 0;
+        workspace_bytes  = arena_bytes + pause_call_bytes;
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -824,7 +886,10 @@ struct Executor::Impl {
                     "prompt chunk");
             }
         }
-        workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
+        workspace = std::make_unique<WorkspaceArena>(arena_bytes);
+        if (options.interleave_prompts) {
+            pause_call = std::make_unique<WorkspaceArena>(pause_call_bytes);
+        }
         if (options.dspine || options.dflash2 || options.eagle3) { make_spine(); }
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
@@ -2111,6 +2176,30 @@ struct Executor::Impl {
             }
         }
         count_backed();
+    }
+
+    // The KV granules back(sequence, end) would map, counted without mapping anything.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const {
+        if (paged || !growing) { return 0; }
+        if (sequence >= options.sequences) {
+            throw std::out_of_range("inkling2 back_bytes: invalid sequence");
+        }
+        if (end > options.max_context) { return SIZE_MAX; }
+        const auto positions =
+            std::min<std::uint32_t>(options.max_context,
+                                    std::uint32_t(round_up(end, 256)));
+        std::size_t need = 0;
+        for (const KvArea* area : sequence_areas) {
+            need += missing(*area, sequence, positions);
+        }
+        return need;
+    }
+
+    // Whether the device has room now for `bytes` of attention caches, keeping the launch reserve
+    // free.
+    [[nodiscard]] bool can_map(std::size_t bytes) const {
+        if (paged || !growing) { return true; }
+        return loan_fits(bytes, launch_reserve());
     }
 
     void release(std::uint32_t sequence) {
@@ -4289,9 +4378,14 @@ struct Executor::Impl {
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::uint32_t> branches = {},
                  std::uint32_t shared = 0, std::span<const ImageRows> images = {},
-                 std::uint32_t state_at = 0) {
+                 std::uint32_t state_at = 0, const Between* between = nullptr) {
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && branches.empty() && images.empty()) {
+            if (between != nullptr) {
+                throw std::invalid_argument(
+                    "inkling2 forward: a prompt span cannot pause between the layers of a prompt "
+                    "step");
+            }
             forward_span(sequence, tokens, logit_rows);
             return;
         }
@@ -4310,6 +4404,11 @@ struct Executor::Impl {
         if (!images.empty() && branching) {
             throw std::invalid_argument("inkling2 forward_branches: images in a branch pass");
         }
+        const Between* pause =
+            between != nullptr && options.interleave_prompts && !branching && images.empty() &&
+                    t >= int(Executor::kLendTokens)
+                ? between
+                : nullptr;
         check_images(images, t);
         const std::uint32_t first = positions[sequence];
         if (first + std::uint32_t(t) > options.max_context) {
@@ -4359,7 +4458,7 @@ struct Executor::Impl {
         const int tap_rows = c.kept - tap_first;
         c.plane = std::int64_t(t) * hidden;
         c.spark_rows = c.kept;
-        run_with_taps(c, images, tap_first, tap_rows);
+        run_with_taps(c, images, tap_first, tap_rows, pause, tokens, pos);
         if (tap_rows > 0) {
             spine->commit(spine->lane(sequence), first + std::uint32_t(tap_first), 0,
                           std::uint32_t(tap_rows), stream);
@@ -4699,11 +4798,25 @@ struct Executor::Impl {
 
     // The visits of a call, whose spine drafter gets its taps of rows [tap_first, tap_first +
     // tap_rows) as the visits end.
-    void run_with_taps(Call& c, std::span<const ImageRows> images, int tap_first, int tap_rows) {
-        place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
+    void run_with_taps(Call& c, std::span<const ImageRows> images, int tap_first, int tap_rows,
+                       const Between* between = nullptr,
+                       std::span<const std::int32_t> staged_tokens = {},
+                       std::span<const std::int32_t> staged_positions = {}) {
+        if (between != nullptr) {
+            if (!pause_call) {
+                throw std::logic_error("inkling2: a pause callback without a pause arena");
+            }
+            pause_call->reset();
+            place_call(c, [&](std::size_t bytes) { return pause_call->alloc_bytes(bytes).data; });
+        } else {
+            place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
+        }
         embed(c, images);
         c.guess = guess_budget > 0 && c.t == 1 && !c.chunk && c.q8;
         const bool ahead_call = ahead != nullptr && !c.chunk && c.q8;
+        const std::size_t pause_visits = main_visits > 1 ? main_visits - 1 : 0;
+        const double pause_share = pause_visits != 0 ? 1.0 / double(pause_visits) : 0.0;
+        double paused_share      = 0.0;
         for (std::size_t v = 0; v < main_visits; ++v) {
             if (ahead_call) { read_weights_ahead(v, c.t, c.guess); }
             visit(c, v);
@@ -4711,6 +4824,17 @@ struct Executor::Impl {
                 store_tap(spine_tap_after[v], c.states.buffers[c.states.cur], tap_first, tap_rows);
             }
             keep_tap(c, v);
+            if (between != nullptr && v + 1 < main_visits) {
+                const double share =
+                    v + 1 == pause_visits ? 1.0 - paused_share : pause_share;
+                paused_share += share;
+                (*between)(share);
+                // Nested work may have reset the workspace and overwritten the staged arrays.
+                // The prompt's cross-visit buffers live in pause_call; restore the positions and
+                // drop the nested scratch before the next visit.
+                if (!staged_tokens.empty()) { stage(staged_tokens, staged_positions, {}); }
+                workspace->reset();
+            }
         }
         join_guesses(c);
         if (ahead_call) { ahead->join(stream); }
@@ -5450,9 +5574,19 @@ std::string Executor::expert_cpu_description() const {
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const ImageRows> images,
-                       std::uint32_t state_at) {
-    impl_->forward(sequence, tokens, logit_rows, {}, 0, images, state_at);
+                       std::uint32_t state_at, const Between* between) {
+    impl_->forward(sequence, tokens, logit_rows, {}, 0, images, state_at, between);
 }
+
+std::uint32_t Executor::kept_tokens() const {
+    return std::min<std::uint32_t>(impl_->options.prefill_chunk, 2048);
+}
+
+std::size_t Executor::back_bytes(std::uint32_t sequence, std::uint32_t end) const {
+    return impl_->back_bytes(sequence, end);
+}
+
+bool Executor::can_map(std::size_t bytes) const { return impl_->can_map(bytes); }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
 

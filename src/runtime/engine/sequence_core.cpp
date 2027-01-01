@@ -1953,7 +1953,15 @@ struct SequenceCore<Instance>::Impl {
                 const typename Instance::Executor::Between others = [&](double share) {
                     between_layers(r, n, share);
                 };
-                executor.forward(r.slot, chunk, logit_rows, state_at, &others);
+                if constexpr (kWholeUnits) {
+                    r.vision_seconds += instance.forward_units(
+                        r.slot, models::qwen3_5::PreparedPromptAccess::view(r.prompt), r.prefilled,
+                        chunk, logit_rows, state_at, encoded_media, &others);
+                } else if constexpr (kCarriesImages) {
+                    executor.forward(r.slot, chunk, logit_rows, {}, state_at, &others);
+                } else {
+                    executor.forward(r.slot, chunk, logit_rows, state_at, &others);
+                }
                 return;
             }
         }
