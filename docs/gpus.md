@@ -228,6 +228,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ✅ | GTX 1080 | 8 GB | GeForce | ✓ | Neutrino-2 with Vision and DSpark on Linux at 130 W ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#neutrino-2-on-a-gtx-1080)) |
 | ⬜ | GTX 1070 Ti | 8 GB | GeForce | | |
 | ✅ | GTX 1070 | 8 GB | GeForce | ✓ | [Qwen3.5 4B](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen35-9b-4b-2b-and-08b) UD-Q4_K_XL |
+| ✅ | P102-100 | 5 or 10 GB | Mining | | Qwen4-35B-A3B GSQ-RCO IQ3_XXS Uncensored on Linux in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#p102-100-qwen4-35b-a3b) |
 | ⬜ | TITAN Xp / TITAN X (Pascal) | 12 GB | GeForce | | |
 | ⬜ | Quadro P6000 | 24 GB | Workstation | | |
 | ⬜ | Quadro P5000 | 16 GB | Workstation | | |
