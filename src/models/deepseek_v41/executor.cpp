@@ -668,6 +668,11 @@ struct Executor::Impl {
         growing = !model.expert_banks().empty() && rank0_has_experts &&
                   !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
                   vmm::granularity(device_id) != 0;
+        if (options.interleave_prompts && !growing) {
+            throw std::invalid_argument(
+                "deepseek_v41 executor: paused prompt calls need host or disk experts beside an "
+                "elastic expert cache, on a device with virtual memory management");
+        }
         hidden      = int(config.hidden_size);
         streams     = int(config.hc_mult);
         heads       = int(config.num_attention_heads);
@@ -5151,9 +5156,10 @@ struct Executor::Impl {
         GrowableRegion borrowed;
         Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
-            // Beside a paused call the other sequences' caches may still grow.
-            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)),
-                                   launch_reserve() + (pauses ? kKvHeadroom : 0));
+            // Beside a paused call the other sequences' caches may still grow, where there is room.
+            const std::size_t bytes = span_buffers(std::size_t(n));
+            if (pauses) { borrowed = borrow_span(*delivery, bytes, launch_reserve() + kKvHeadroom); }
+            if (!borrowed) { borrowed = borrow_span(*delivery, bytes, launch_reserve()); }
             if (!borrowed && pauses && std::uint32_t(n) <= options.prefill_chunk) {
                 // A chunk that the cache cannot lend its rows' memory runs in the workspace.
                 forward(sequence, tokens, logit_rows, 0, images, state_at, next);
@@ -5214,7 +5220,10 @@ struct Executor::Impl {
         stage_images(images, n);
         read_engram_rows(tokens, std::vector<std::uint32_t>(std::size_t(n), sequence), true, step_dead,
                          true);
-        read_ahead(sequence, first + std::uint32_t(n), next);
+        // A pausing call reads ahead after its last pause: the other sequences' calls wait for a
+        // batch in flight before they read their own rows.
+        const auto read_next = [&] { read_ahead(sequence, first + std::uint32_t(n), next); };
+        if (!pauses) { read_next(); }
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = static_cast<float*>(span_alloc(std::size_t(n) * streams * hidden * 4));
@@ -5259,6 +5268,7 @@ struct Executor::Impl {
         };
         for (std::size_t v = 0; v < visits.size(); ++v) {
             if (pauses && v > 0) { pause(1.0 / double(visits.size() - 1)); }
+            if (pauses && v + 1 == visits.size()) { read_next(); }
             const Visit& visit = visits[v];
             const auto l       = std::size_t(visit.layer);
             const LayerPlan& p = layers[l];

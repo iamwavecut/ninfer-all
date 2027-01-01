@@ -870,9 +870,6 @@ void check_interleaved_prompts(const EngineOptions& options, const DeviceContext
     if (options.max_concurrency < 2) {
         refuse("needs a second request to let in (--max-concurrency 2 or more)");
     }
-    if (options.prefill_chunk != 0 && options.prefill_chunk < 512) {
-        refuse("pauses prompt steps of 512 tokens or more (--prefill-chunk)");
-    }
     if (!unsupported.empty()) { refuse("does not run beside " + std::string(unsupported)); }
 }
 
