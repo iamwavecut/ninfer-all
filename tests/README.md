@@ -333,6 +333,13 @@ after a long reply and checks how many tokens the next request reuses. Exit 77 m
 the model did not produce the required conversation. Use `--spec none` on the server
 to check ordinary decoding.
 
+`tests/test_sequence_interleave.cpp` (`ninfer_sequence_interleave_test`) unit-tests the shared
+pause policy with mock executors: option-off callback construction, the `kLendTokens` and
+`kept_tokens()` thresholds, the 2,048-token between-step cap, `can_map()` headroom and `decode_owed`
+accounting, partial `share_paused` accounting, nested decode and prefill exception ownership,
+pause-time admission/`prepare_images()` ordering, and the `NextPromptCall`/`kWholeUnits` prompt
+call shapes.
+
 `tests/test_interleave_live.py` starts its own loopback servers and checks
 `--interleave-prompts` on a model whose executor pauses between prompt layers (Mistral 5, Flint,
 Gemma 4, Inkling 2 or Hy4-Flash) beside an elastic expert cache: one long prompt with three short chats arriving during its read, with the
@@ -340,8 +347,10 @@ option on, without it and the long prompt alone; plus a busy arm where the long 
 another request is already decoding, with the option off and on. With the option on each short chat
 reaches its first token while the long prompt is still reading and the long reply equals the one
 alone; with it off the short chats wait out the long read. The busy arm compares the longest gap
-between the decoding request's streamed tokens and its total with and without interleaving. The
-checks run each arm on a fresh server of the same build and compare replies and timings. For Gemma 4
+between the decoding request's streamed tokens and its total with and without interleaving (the
+default run's busy arm checks reply identity and that the chat finishes well before the long
+prompt). The checks run each arm on a fresh server of the same build and compare replies and
+timings. For Gemma 4
 (whose 2,048-token steps already serve short chats between steps without interleaving), Flint,
 Inkling 2 and Hy4-Flash (whose concurrent prompt passes change replies, so short-arm replies are not
 a parity check), pass `--busy-only`: it runs the alone long prompt and the busy arm (option off and

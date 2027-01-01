@@ -226,20 +226,20 @@ input and position state are put back before its head. A step that takes an imag
 runs through without pausing, and pays the decode rounds it skipped later, one per loop
 iteration. With the option off nothing changes.
 
-On an RTX 3090 at 420 W (Linux, CUDA 13.4, GCC 16.2.1), Mistral 5 Nano 95B-A7B MXFP4 with host
+On an RTX 3090 at 350 W (Linux, CUDA 13.4, GCC 16.2.1), Mistral 5 Nano 95B-A7B MXFP4 with host
 experts, `--max-concurrency 2 --max-context 524288`, the default MTP drafts, temperature 0: one
 78,525-token prompt with three short chats arriving at 5%, 45% and 85% of its alone first-token time
-(1.0, 9.5 and 18 s in these runs), three rounds, a fresh server for each run:
+(1.0, 8.9 and 16.8 s in these runs), three rounds, a fresh server for each run:
 
 | | Short: first token, median (worst) | Long: finished, median (range) |
 |---|---:|---:|
-| Off | 13.2 s (20.4) | 22.8 s (22.4 to 23.2) |
-| On | 1.21 s (1.48) | 28.6 s (28.3 to 28.8) |
-| Long prompt alone | - | 22.5 s (21.9 to 25.5) |
+| Off | 12.4 s (19.1) | 21.1 s (21.05 to 21.13) |
+| On | 1.14 s (1.22) | 23.8 s (23.8 to 23.9) |
+| Long prompt alone | - | 20.5 s (20.4 to 20.5) |
 
 With the option on, the long reply matched the run without company in all three rounds, and the
-short replies matched the stock ones. The long prompt finished 5.8 s later for the three short
-chats (28.6 against 22.8 s). A long prompt that arrived while another request was already decoding
+short replies matched the stock ones. The long prompt finished 2.7 s later for the three short
+chats (23.8 against 21.1 s). A long prompt that arrived while another request was already decoding
 also got the alone reply.
 
 On the same RTX 3090, Gemma 4 26B-A4B Q4_0 (`--max-context 32768 --max-concurrency 2
