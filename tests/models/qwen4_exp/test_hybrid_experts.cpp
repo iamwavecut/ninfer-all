@@ -5,6 +5,7 @@
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
+#include "largest_error.h"
 #include "ops/op_tester.h"
 
 #include <array>
@@ -244,7 +245,8 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
             for (std::size_t i = 0; i < actual.size(); ++i) {
                 const double delta = actual[i] - expected[i];
                 error += delta * delta; norm += expected[i] * expected[i];
-                peak = std::max(peak, std::abs(expected[i])); max_error = std::max(max_error, std::abs(delta));
+                peak = std::max(peak, std::abs(expected[i]));
+                ninfer::test::keep_largest(max_error, std::abs(delta));
             }
             const double relative = std::sqrt(error / norm), gross = max_error / peak;
             require(std::isfinite(relative) && relative < (a8 ? 0.04 : 0.001), "hybrid FP64 relative error");

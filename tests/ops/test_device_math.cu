@@ -2,6 +2,7 @@
 // values: on every float, the bits of the general forms wherever the result is a normal number, and
 // the stated value elsewhere; on a sample, the FP64 function.
 #include "core/device_launch.h"
+#include "largest_error.h"
 #include "ops/common/math.cuh"
 #include "ops/op_tester.h"
 
@@ -99,7 +100,7 @@ int main() {
             const double e = std::exp(double(x[i])), g = 1.0 / (1.0 + std::exp(-double(x[i])));
             for (const double error : {std::fabs(power[i] - e) / e, std::fabs(gate[i] - g) / g}) {
                 outside += !(error <= bound);
-                worst = std::max(worst, error / bound);
+                ninfer::test::keep_largest(worst, error / bound);
             }
         }
         std::cout << "worst error " << worst << " of its bound, " << outside << " outside\n";

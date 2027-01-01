@@ -10,6 +10,7 @@
 // last bands among them, keeps the oracle short; every column is compared.
 #include "core/arena.h"
 #include "core/weight_view.h"
+#include "largest_error.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear.h"
@@ -597,7 +598,8 @@ int long_block_case(std::mt19937& rng, const Basis& b) {
     double scale      = 0;
     for (std::size_t c = 0; c < std::size_t(kColumns); ++c) {
         const Activation& want = input.activations[c];
-        scale = std::max(scale, std::fabs(got_scales[c] * double(b.code_scale) / want.scale - 1.0));
+        ninfer::test::keep_largest(
+            scale, std::fabs(got_scales[c] * double(b.code_scale) / want.scale - 1.0));
         for (std::size_t i = 0; i < std::size_t(b.k); ++i) {
             const int off = std::abs(cell(got[c * std::size_t(b.k) + i]) - cell(want.codes[i]));
             moved += off != 0;
@@ -684,7 +686,7 @@ int long_rows_case(std::mt19937& rng, const Basis& b, std::int32_t columns, bool
     for (std::size_t c = 0; c < std::size_t(columns); ++c) {
         if (c % 4 == 3) { continue; }
         const Activation& want = input.activations[c];
-        scale                  = std::max(
+        ninfer::test::keep_largest(
             scale, std::fabs(double(std::bit_cast<float>(got_scales[1][c])) / want.scale - 1));
         for (std::size_t i = 0; i < k; ++i) {
             const int off = std::abs(int(got[1][c * k + i]) - want.codes[i]);

@@ -1,5 +1,6 @@
 #include "core/arena.h"
 #include "core/device_launch.h"
+#include "largest_error.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/kv_recall.h"
 #include "ops/kv_cache/d256_profile.h"
@@ -190,8 +191,8 @@ int build_case(KvCacheStorage storage, int heads, double tolerance, const char* 
                 }
                 // The codes themselves: at most half a step a value.
                 const double codec = 0.5 * largest / 127.0 * std::sqrt(double(kDim));
-                worst = std::max(worst, (std::sqrt(error) - 1.02 * codec) /
-                                            std::sqrt(row < kRows - 1 ? norm : square));
+                ninfer::test::keep_largest(worst, (std::sqrt(error) - 1.02 * codec) /
+                                                      std::sqrt(row < kRows - 1 ? norm : square));
             }
         }
     }
