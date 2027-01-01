@@ -45,9 +45,9 @@ struct Q6SimtDecodeAtom {
 };
 
 struct Q6MmaDecodeAtom {
-#if defined(NINFER_SM75_FORMS)
-    // The unscaled codes as FP16 pairs, for Turing's FP16 MMA: the code in the mantissa of FP16 1024.0
-    // less 1056. `high` holds both high-bit bytes, the first in its low half.
+    // The unscaled codes as FP16 pairs, for the FP16 tensor cores of Turing and Volta: the code in
+    // the mantissa of FP16 1024.0 less 1056. `high` holds both high-bit bytes, the first in its low
+    // half.
     static __device__ __forceinline__ void decode_eight_f16(unsigned word, unsigned high,
                                                             unsigned (&out)[4]) {
         const unsigned kMagic = 0x64006400u; // fp16 1024.0 in both halves
@@ -64,13 +64,12 @@ struct Q6MmaDecodeAtom {
         const unsigned biased[4] = {
             __byte_perm(even, kMagic, 0x7150), __byte_perm(even, kMagic, 0x7372),
             __byte_perm(odd, kMagic, 0x7150), __byte_perm(odd, kMagic, 0x7372)};
-#    pragma unroll
+#pragma unroll
         for (int i = 0; i < 4; ++i) {
             const __half2 value = __hsub2(half2_from_bits(biased[i]), half2_from_bits(kBias));
             out[i]              = *reinterpret_cast<const unsigned*>(&value);
         }
     }
-#endif
 
     // Four packed bytes plus their two high-bit bytes -> four bf16 pairs, in weight order; out[i]
     // holds the pair decode_pair produces at lane = 4 * chunk + i.

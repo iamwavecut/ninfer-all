@@ -227,7 +227,8 @@ __global__ void scaled_codes(int count, const std::uint16_t* scales, unsigned wo
     detail::Q6MmaDecodeAtom::decode_eight_f16(word, high & 0xffffu, codes[2]);
     for (int format = 0; format < kCodeFormats; ++format) {
         for (int pair = 0; pair < 4; ++pair) {
-            const unsigned product = ninfer::ops::sm75::scaled_f16_codes(codes[format][pair], scale);
+            const unsigned product =
+                ninfer::ops::detail::sm70::scaled_f16_codes(codes[format][pair], scale);
             std::uint16_t* to      = out + (std::int64_t(i) * kCodeFormats + format) * 8 + 2 * pair;
             to[0]                  = std::uint16_t(product & 0xffffu);
             to[1]                  = std::uint16_t(product >> 16);

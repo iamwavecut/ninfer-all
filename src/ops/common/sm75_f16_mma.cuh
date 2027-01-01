@@ -36,15 +36,6 @@ __device__ __forceinline__ unsigned bf16x2_fp16_rounded(unsigned x) {
     return rounded(x & 0xffffu) | (rounded(x >> 16) << 16);
 }
 
-// The values of two FP16 integers (decoded weight codes) times a group's binary16 scale: one correctly
-// rounded FP16 product each, saturated to +-65504.
-__device__ __forceinline__ unsigned scaled_f16_codes(unsigned codes, __half2 scale) {
-    const __half2 product = __hmul2(*reinterpret_cast<const __half2*>(&codes), scale);
-    const unsigned bits   = *reinterpret_cast<const unsigned*>(&product);
-    // An overflow is an infinity (0x7c00); one less is the largest finite value.
-    return bits - ((((bits & 0x7fff7fffu) + 0x04000400u) & 0x80008000u) >> 15);
-}
-
 } // namespace sm75
 
 // m16n8k16 with FP16 A and BF16 B: every value of B below 2^16 as its FP16 rounding, on FP16 m16n8k8

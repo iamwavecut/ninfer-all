@@ -12,6 +12,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/rowsplit_mma.cuh"
+#include "ops/common/sm70_f16_tile.cuh"
 #include "ops/common/sm75_f16_mma.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_geometry.h"
@@ -52,28 +53,33 @@ constexpr int kRouterThreads = 32 * kRouterWarps;
 constexpr int kRouterSimtThreads   = 256;
 constexpr int kRouterSimtMaxTokens = 16;
 
-// The weight operands of the cooperative products below, in the form mma_rows_bf16_column takes them
-// (BF16, or FP16 in a Turing image): eight router weights, and two Q8 codes times their group's
-// binary16 scale.
+// The cooperative products below take BF16 weights and activation columns, except in the images of
+// cards without BF16 tensor cores: a Turing image multiplies FP16 weights by BF16 columns
+// (mma_rows_bf16_column), a Volta image FP16 weights by FP16 columns (sm70_f16_tile.cuh).
+#if defined(NINFER_SM70_DEVICE) || defined(NINFER_SM75_DEVICE)
+#    define NINFER_F16_TILES
+#endif
+
+// Eight router weights, and two Q8 codes times their group's binary16 scale.
 __device__ __forceinline__ void stage_router_weights(__nv_bfloat16* dst, const __nv_bfloat16* src,
                                                      bool present) {
-#if defined(NINFER_SM75_DEVICE)
+#if defined(NINFER_F16_TILES)
     const uint4 w = present ? load_vec<uint4>(src) : make_uint4(0, 0, 0, 0);
-    store_vec(dst, make_uint4(bf16_row_operand(w.x), bf16_row_operand(w.y), bf16_row_operand(w.z),
-                              bf16_row_operand(w.w)));
+    store_vec(dst, make_uint4(sm70::bf16x2_to_f16x2(w.x), sm70::bf16x2_to_f16x2(w.y),
+                              sm70::bf16x2_to_f16x2(w.z), sm70::bf16x2_to_f16x2(w.w)));
 #else
     cp_async_zfill<16, Cache::cg>(dst, src, present ? 16 : 0);
 #endif
 }
 
 __device__ __forceinline__ unsigned q8_weight_pair(std::uint16_t codes, std::uint16_t scale_bits) {
-#if defined(NINFER_SM75_DEVICE)
+#if defined(NINFER_F16_TILES)
     // 1024 + (q ^ 128) less 1152, exact in FP16.
     const unsigned biased  = codes ^ 0x8080u;
     const __half2 unscaled = __hsub2(
         half2_from_bits((biased & 0xffu) | ((biased & 0xff00u) << 8) | 0x64006400u),
         half2_from_bits(0x64806480u));
-    return sm75::scaled_f16_codes(load_vec<std::uint32_t>(&unscaled),
+    return sm70::scaled_f16_codes(load_vec<std::uint32_t>(&unscaled),
                                   __half2half2(__ushort_as_half(scale_bits)));
 #else
     const float scale          = __half2float(__ushort_as_half(scale_bits));
@@ -84,6 +90,78 @@ __device__ __forceinline__ unsigned q8_weight_pair(std::uint16_t codes, std::uin
     return load_vec<std::uint32_t>(&value);
 #endif
 }
+
+// The stages of activation columns that a thread has filled. In a Volta image they hold FP16, and
+// `beyond` marks those with a value that FP16 saturates.
+struct ColumnStages {
+#if defined(NINFER_SM70_DEVICE)
+    unsigned beyond = 0;
+#endif
+    __device__ __forceinline__ void start([[maybe_unused]] int stage) {
+#if defined(NINFER_SM70_DEVICE)
+        beyond &= ~(1u << stage);
+#endif
+    }
+
+    // Eight values, zeros if the column is not present.
+    __device__ __forceinline__ void copy([[maybe_unused]] int stage, __nv_bfloat16* dst,
+                                         const __nv_bfloat16* src, bool present) {
+#if defined(NINFER_SM70_DEVICE)
+        if (sm70::stage_f16_column(dst, src, present)) { beyond |= 1u << stage; }
+#else
+        cp_async_zfill<16, Cache::cg>(dst, src, present ? 16 : 0);
+#endif
+    }
+
+    // The block's barrier before it uses a stage. True if some thread saturated a value of it.
+    __device__ __forceinline__ bool wait([[maybe_unused]] int stage) const {
+#if defined(NINFER_SM70_DEVICE)
+        return __syncthreads_or((beyond >> stage) & 1u) != 0;
+#else
+        __syncthreads();
+        return false;
+#endif
+    }
+};
+
+#if defined(NINFER_SM70_DEVICE)
+// The sums of 64 rows by 8 ColumnTiles columns on Volta's tensor cores.
+template <int ColumnTiles>
+struct VoltaSums {
+    float sums[2][ColumnTiles][8] = {};
+    sm70::TileLane at;
+
+    // Adds the 64 values of K of a staged tile. `column(c)` is tile column c's stored BF16 values,
+    // or null past the last one.
+    template <class Column>
+    __device__ __forceinline__ void add(const void* rows, const void* columns, int column0,
+                                        bool saturated, Column&& column) {
+        sm70::add_tile(sums, rows, columns, column0, at);
+        if (!saturated) { return; }
+#    pragma unroll
+        for (int j = 0; j < ColumnTiles; ++j) {
+#    pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const __nv_bfloat16* values = column(column0 + 8 * j + at.column(i));
+                if (values == nullptr) { continue; }
+#    pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    sums[half][j][i] += sm70::tile_excess(rows, 32 * half + at.row(i), values);
+                }
+            }
+        }
+    }
+
+    // The sums of rows 16 mi to 16 mi + 15 as mma_m16n8k16 would leave them.
+    __device__ __forceinline__ void to_m16n8(float (&out)[4], int mi, int j) const {
+        const float4 v = sm70::m16n8_sums(sums[mi >> 1][j], mi & 1);
+        out[0]         = v.x;
+        out[1]         = v.y;
+        out[2]         = v.z;
+        out[3]         = v.w;
+    }
+};
+#endif
 
 // One CTA per router row. The tile of the MMA router is 16 rows, which is right for a chunk and
 // leaves 17 CTAs for a decode step; this leaves 257 and streams one weight row per CTA.
@@ -166,8 +244,14 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
     const int token0 = static_cast<int>(blockIdx.y) * kRouterBN;
 
     float acc[4] = {};
+    ColumnStages staged;
+#if defined(NINFER_SM70_DEVICE)
+    float volta[8] = {};
+    const sm70::TileLane at;
+#endif
 
     auto stage_inputs = [&](int stage, int kt) {
+        staged.start(stage);
         const int k0 = kt * kRouterBK;
         for (int item = tid; item < kRouterBM * (kRouterBK / 8); item += kRouterThreads) {
             const int row   = item / (kRouterBK / 8);
@@ -186,7 +270,7 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
             auto* dst     = &Xs[stage][col * kRouterBK + gemm_swz64(col, k8 * 8)];
             const auto* src =
                 x + static_cast<std::int64_t>(tt < tokens ? tt : 0) * kHidden + k0 + k8 * 8;
-            cp_async_zfill<16, Cache::cg>(dst, src, tt < tokens ? 16 : 0);
+            staged.copy(stage, dst, src, tt < tokens);
         }
     };
 
@@ -196,20 +280,34 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
         cp_commit();
     }
 
-    const int a_mat    = lane >> 3;
-    const int a_rin    = lane & 7;
-    const int a_rowoff = a_rin + ((a_mat & 1) << 3);
-    const int a_coloff = (a_mat >> 1) << 3;
-    const int b_rin    = lane & 7;
-    const int b_koff   = ((lane >> 3) & 1) << 3;
+    [[maybe_unused]] const int a_mat    = lane >> 3;
+    [[maybe_unused]] const int a_rin    = lane & 7;
+    [[maybe_unused]] const int a_rowoff = a_rin + ((a_mat & 1) << 3);
+    [[maybe_unused]] const int a_coloff = (a_mat >> 1) << 3;
+    [[maybe_unused]] const int b_rin    = lane & 7;
+    [[maybe_unused]] const int b_koff   = ((lane >> 3) & 1) << 3;
 
 #pragma unroll 1
     for (int kt = 0; kt < kHidden / kRouterBK; ++kt) {
         const int stage = kt & 1;
         cp_wait<kRouterStages - 1>();
-        __syncthreads();
+        [[maybe_unused]] const bool saturated = staged.wait(stage);
 
-#pragma unroll
+#if defined(NINFER_SM70_DEVICE)
+        sm70::add_tile16(volta, Ws[stage], Xs[stage], warp * 8, at);
+        // Quad pairs 2 and 3 hold the other half of K for the same rows.
+        if (saturated && at.quad < 2) {
+#    pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int token = token0 + warp * 8 + at.column(i);
+                if (token >= tokens) { continue; }
+                volta[i] += sm70::tile_excess(Ws[stage], at.row(i),
+                                              x + static_cast<std::int64_t>(token) * kHidden +
+                                                  kt * kRouterBK);
+            }
+        }
+#else
+#    pragma unroll
         for (int ki = 0; ki < kRouterBK / 16; ++ki) {
             unsigned af[1][4];
             unsigned bf[2];
@@ -223,6 +321,7 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
                         smem_addr(&Xs[stage][brow * kRouterBK + gemm_swz64(brow, bcol)]));
             mma_rows_bf16_column(af, bf[0], bf[1], [&](int) -> float (&)[4] { return acc; });
         }
+#endif
 
         __syncthreads();
         const int next = kt + kRouterStages;
@@ -230,6 +329,14 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
         cp_commit();
     }
     cp_wait<0>();
+#if defined(NINFER_SM70_DEVICE)
+    sm70::join_tile16(volta);
+    const float4 joined = sm70::m16n8_sums(volta, 0);
+    acc[0]              = joined.x;
+    acc[1]              = joined.y;
+    acc[2]              = joined.z;
+    acc[3]              = joined.w;
+#endif
 
     const int gid = lane >> 2;
     const int lid = lane & 3;
@@ -581,12 +688,12 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const int a_mat          = lane >> 3;
-    const int a_rin          = lane & 7;
-    const int a_rowoff       = a_rin + ((a_mat & 1) << 3);
-    const int a_coloff       = (a_mat >> 1) << 3;
-    const int b_rin          = lane & 7;
-    const int b_koff         = ((lane >> 3) & 1) << 3;
+    [[maybe_unused]] const int a_mat    = lane >> 3;
+    [[maybe_unused]] const int a_rin    = lane & 7;
+    [[maybe_unused]] const int a_rowoff = a_rin + ((a_mat & 1) << 3);
+    [[maybe_unused]] const int a_coloff = (a_mat >> 1) << 3;
+    [[maybe_unused]] const int b_rin    = lane & 7;
+    [[maybe_unused]] const int b_koff   = ((lane >> 3) & 1) << 3;
     const int gid            = lane >> 2;
     const int lid            = lane & 3;
     constexpr int row_blocks = Intermediate / (kExpertBM / 2);
@@ -617,6 +724,10 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
             src_row[i]    = x + static_cast<std::int64_t>(row) * kHidden;
         }
         float acc[4][WarpNT][4] = {};
+        ColumnStages staged;
+#if defined(NINFER_SM70_DEVICE)
+        VoltaSums<WarpNT> volta;
+#endif
 
         auto global_row = [&](int local_row) {
             const int logical = logical0 + (local_row & (kExpertBM / 2 - 1));
@@ -640,6 +751,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
         };
 
         auto stage_inputs = [&](int stage, int kt) {
+            staged.start(stage);
             const int k0 = kt * kExpertBK;
 #pragma unroll
             for (int i = 0; i < StageIters; ++i) {
@@ -647,7 +759,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                 const int col  = item / StageChunks;
                 const int k8   = item - col * StageChunks;
                 auto* dst      = &Bs[stage][col * kExpertBK + gemm_swz64(col, k8 * 8)];
-                cp_async_zfill<16, Cache::cg>(dst, src_row[i] + k0 + k8 * 8, col < cols ? 16 : 0);
+                staged.copy(stage, dst, src_row[i] + k0 + k8 * 8, col < cols);
             }
 
             const int group = kt;
@@ -671,7 +783,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                 unsigned decoded[4];
                 const unsigned packed =
                     *reinterpret_cast<const unsigned*>(&Cr[stage][row * 32 + chunk * 4]);
-#if defined(NINFER_SM75_DEVICE)
+#if defined(NINFER_F16_TILES)
                 Q4MmaDecodeAtom::decode_eight_f16(packed, decoded);
 #else
                 Q4MmaDecodeAtom::decode_eight(packed, decoded);
@@ -694,24 +806,56 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
         for (int kt = 0; kt < kHidden / kExpertBK; ++kt) {
             const int stage = kt % Stages;
             cp_wait<Stages - 1>();
-            __syncthreads();
+            [[maybe_unused]] const bool saturated = staged.wait(stage);
             decode_weight(stage);
             __syncthreads();
 
             if (warp * WarpCols < cols) {
+#if defined(NINFER_SM70_DEVICE)
+                VoltaSums<WarpNT> partial;
+                partial.add(As, Bs[stage], warp * WarpCols, saturated,
+                            [&](int c) -> const __nv_bfloat16* {
+                                return c < cols ? x +
+                                                      static_cast<std::int64_t>(
+                                                          packed_token[begin + column_base + c]) *
+                                                          kHidden +
+                                                      kt * kExpertBK
+                                                : nullptr;
+                            });
+#    pragma unroll
+                for (int half = 0; half < 2; ++half) {
+#    pragma unroll
+                    for (int i = 0; i < 4;
+                         i += 2) { // accumulators i, i + 1, i + 4 and i + 5 share a row
+                        const int row    = 32 * half + partial.at.row(i);
+                        const int column = kt ^ (((row >> 1) & 3) << 3);
+                        const float scale =
+                            __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
+                                &Sr[(row * GroupsPerRow + column) * 2])));
+#    pragma unroll
+                        for (int ni = 0; ni < WarpNT; ++ni) {
+#    pragma unroll
+                            for (int j = i; j < 8; j += (j & 1) ? 3 : 1) {
+                                volta.sums[half][ni][j] =
+                                    fmaf(partial.sums[half][ni][j], scale, volta.sums[half][ni][j]);
+                            }
+                        }
+                    }
+                }
+#else
                 float partial[4][WarpNT][4] = {};
-#pragma unroll
+#    pragma unroll
                 for (int ki = 0; ki < kExpertBK / 16; ++ki) {
                     unsigned af[4][4];
                     unsigned bf[WarpNT][2];
-#pragma unroll
+#    pragma unroll
                     for (int mi = 0; mi < 4; ++mi) {
                         const int row = mi * 16 + a_rowoff;
                         const int col = ki * 16 + a_coloff;
                         ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
                                     smem_addr(&As[row * kExpertBK + gemm_swz64(row, col)]));
                     }
-#pragma unroll
+#    pragma unroll
                     for (int ni = 0; ni < WarpNT; ++ni) {
                         const int brow = warp * WarpCols + ni * 8 + b_rin;
                         const int bcol = ki * 16 + b_koff;
@@ -723,7 +867,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                             [&](int mi) -> float (&)[4] { return partial[mi][ni]; });
                     }
                 }
-#pragma unroll
+#    pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
                     const int row0 = mi * 16 + gid;
                     const int row1 = row0 + 8;
@@ -741,7 +885,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                             : 0.0f;
                     scale0 = __shfl_sync(0xffffffffu, scale0, gid * 4);
                     scale1 = __shfl_sync(0xffffffffu, scale1, gid * 4);
-#pragma unroll
+#    pragma unroll
                     for (int ni = 0; ni < WarpNT; ++ni) {
                         acc[mi][ni][0] = fmaf(partial[mi][ni][0], scale0, acc[mi][ni][0]);
                         acc[mi][ni][1] = fmaf(partial[mi][ni][1], scale0, acc[mi][ni][1]);
@@ -749,6 +893,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                         acc[mi][ni][3] = fmaf(partial[mi][ni][3], scale1, acc[mi][ni][3]);
                     }
                 }
+#endif
             }
 
             __syncthreads();
@@ -760,6 +905,13 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
         __syncthreads();
 
         if (warp * WarpCols < cols) {
+#if defined(NINFER_SM70_DEVICE)
+#    pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+#    pragma unroll
+                for (int ni = 0; ni < WarpNT; ++ni) { volta.to_m16n8(acc[mi][ni], mi, ni); }
+            }
+#endif
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const int row0 = logical0 + mi * 16 + gid;
@@ -816,88 +968,94 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
         const auto* scales = Indirect ? static_cast<const std::uint8_t*>(tables[(0 + 2) * kExperts + expert]) : bank_scales;
 
 
-    const int a_mat              = lane >> 3;
-    const int a_rin              = lane & 7;
-    const int a_rowoff           = a_rin + ((a_mat & 1) << 3);
-    const int a_coloff           = (a_mat >> 1) << 3;
-    const int b_rin              = lane & 7;
-    const int b_koff             = ((lane >> 3) & 1) << 3;
-    const int gid                = lane >> 2;
-    const int lid                = lane & 3;
-    constexpr int groups_per_row = kHidden / 32;
+        [[maybe_unused]] const int a_mat    = lane >> 3;
+        [[maybe_unused]] const int a_rin    = lane & 7;
+        [[maybe_unused]] const int a_rowoff = a_rin + ((a_mat & 1) << 3);
+        [[maybe_unused]] const int a_coloff = (a_mat >> 1) << 3;
+        [[maybe_unused]] const int b_rin    = lane & 7;
+        [[maybe_unused]] const int b_koff   = ((lane >> 3) & 1) << 3;
+        const int gid                       = lane >> 2;
+        const int lid                       = lane & 3;
+        constexpr int groups_per_row        = kHidden / 32;
 
-    const int column_iterations = Routed ? (count + kExpertBN - 1) / kExpertBN : 1;
-    for (int iteration = 0; iteration < column_iterations; ++iteration) {
-        const int column_base = iteration * kExpertBN;
-        const int cols        = count - column_base < kExpertBN ? count - column_base : kExpertBN;
-        float acc[4][4]       = {};
+        const int column_iterations = Routed ? (count + kExpertBN - 1) / kExpertBN : 1;
+        for (int iteration = 0; iteration < column_iterations; ++iteration) {
+            const int column_base = iteration * kExpertBN;
+            const int cols  = count - column_base < kExpertBN ? count - column_base : kExpertBN;
+            float acc[4][4] = {};
+            ColumnStages staged;
+#if defined(NINFER_SM70_DEVICE)
+            VoltaSums<1> volta;
+#endif
 
-        auto global_row = [&](int local_row) {
-            const int logical = logical0 + (local_row & (kExpertBM / 2 - 1));
-            const int row     = logical + (local_row >= kExpertBM / 2 ? Intermediate : 0);
-            return (Routed && !Indirect ? expert * (2 * Intermediate) : 0) + row;
-        };
+            auto global_row = [&](int local_row) {
+                const int logical = logical0 + (local_row & (kExpertBM / 2 - 1));
+                const int row     = logical + (local_row >= kExpertBM / 2 ? Intermediate : 0);
+                return (Routed && !Indirect ? expert * (2 * Intermediate) : 0) + row;
+            };
 
-        auto stage_x = [&](int stage, int kt) {
-            const int k0 = kt * kExpertBK;
-            for (int item = tid; item < kExpertBN * (kExpertBK / 8); item += kExpertThreads) {
-                const int col        = item / (kExpertBK / 8);
-                const int k8         = item - col * (kExpertBK / 8);
-                const int source_col = begin + column_base + col;
-                auto* dst            = &Bs[stage][col * kExpertBK + gemm_swz64(col, k8 * 8)];
-                const auto* src =
-                    input + static_cast<std::int64_t>(col < cols ? source_col : begin) * kHidden +
-                    k0 + k8 * 8;
-                cp_async_zfill<16, Cache::cg>(dst, src, col < cols ? 16 : 0);
-            }
-        };
+            auto stage_x = [&](int stage, int kt) {
+                staged.start(stage);
+                const int k0 = kt * kExpertBK;
+                for (int item = tid; item < kExpertBN * (kExpertBK / 8); item += kExpertThreads) {
+                    const int col        = item / (kExpertBK / 8);
+                    const int k8         = item - col * (kExpertBK / 8);
+                    const int source_col = begin + column_base + col;
+                    auto* dst            = &Bs[stage][col * kExpertBK + gemm_swz64(col, k8 * 8)];
+                    const auto* src =
+                        input +
+                        static_cast<std::int64_t>(col < cols ? source_col : begin) * kHidden + k0 +
+                        k8 * 8;
+                    staged.copy(stage, dst, src, col < cols);
+                }
+            };
 
-        auto stage_weight = [&](int kt) {
-            constexpr int groups_per_tile   = kExpertBK / 32;
-            constexpr int scale_cache_tiles = 8 / groups_per_tile;
-            const int group0                = kt * groups_per_tile;
-            for (int item = tid; item < kExpertBM * (kExpertBK / 16); item += kExpertThreads) {
-                const int row   = item / (kExpertBK / 16);
-                const int chunk = item - row * (kExpertBK / 16);
-                const std::int64_t gi =
-                    static_cast<std::int64_t>(global_row(row)) * groups_per_row + group0;
-                cp_async<16, Cache::cg>(&Cr[row * kExpertBK + chunk * 16],
-                                        &codes[gi * 32 + chunk * 16]);
-            }
-            if ((kt % scale_cache_tiles) == 0) {
-                for (int row = tid; row < kExpertBM; row += kExpertThreads) {
+            auto stage_weight = [&](int kt) {
+                constexpr int groups_per_tile   = kExpertBK / 32;
+                constexpr int scale_cache_tiles = 8 / groups_per_tile;
+                const int group0                = kt * groups_per_tile;
+                for (int item = tid; item < kExpertBM * (kExpertBK / 16); item += kExpertThreads) {
+                    const int row   = item / (kExpertBK / 16);
+                    const int chunk = item - row * (kExpertBK / 16);
                     const std::int64_t gi =
                         static_cast<std::int64_t>(global_row(row)) * groups_per_row + group0;
-                    cp_async<16, Cache::cg>(&Sr[row * 16], &scales[gi * 2]);
+                    cp_async<16, Cache::cg>(&Cr[row * kExpertBK + chunk * 16],
+                                            &codes[gi * 32 + chunk * 16]);
                 }
-            }
-        };
+                if ((kt % scale_cache_tiles) == 0) {
+                    for (int row = tid; row < kExpertBM; row += kExpertThreads) {
+                        const std::int64_t gi =
+                            static_cast<std::int64_t>(global_row(row)) * groups_per_row + group0;
+                        cp_async<16, Cache::cg>(&Sr[row * 16], &scales[gi * 2]);
+                    }
+                }
+            };
 
-        auto decode_weight = [&](int kt) {
-            constexpr int groups_per_tile   = kExpertBK / 32;
-            constexpr int scale_cache_tiles = 8 / groups_per_tile;
-            const int scale_offset          = (kt % scale_cache_tiles) * groups_per_tile * 2;
-            const int half                  = lane >> 4;
-            const int half_lane             = lane & 15;
-            for (int row_pair = warp * 2; row_pair < kExpertBM; row_pair += kExpertWarps * 2) {
-                const int row = row_pair + half;
-                unsigned scale_pair =
-                    half_lane == 0
-                        ? *reinterpret_cast<const std::uint32_t*>(&Sr[row * 16 + scale_offset])
-                        : 0;
-                scale_pair = __shfl_sync(0xffffffffu, scale_pair, half * 16);
+            auto decode_weight = [&](int kt) {
+                constexpr int groups_per_tile   = kExpertBK / 32;
+                constexpr int scale_cache_tiles = 8 / groups_per_tile;
+                const int scale_offset          = (kt % scale_cache_tiles) * groups_per_tile * 2;
+                const int half                  = lane >> 4;
+                const int half_lane             = lane & 15;
+                for (int row_pair = warp * 2; row_pair < kExpertBM; row_pair += kExpertWarps * 2) {
+                    const int row = row_pair + half;
+                    unsigned scale_pair =
+                        half_lane == 0
+                            ? *reinterpret_cast<const std::uint32_t*>(&Sr[row * 16 + scale_offset])
+                            : 0;
+                    scale_pair = __shfl_sync(0xffffffffu, scale_pair, half * 16);
 #pragma unroll
-                for (int group = 0; group < groups_per_tile; ++group) {
-                    const auto scale =
-                        static_cast<std::uint16_t>((scale_pair >> (group * 16)) & 0xffffu);
-                    const int col     = group * 32 + half_lane * 2;
-                    const std::uint16_t packed =
-                        *reinterpret_cast<const std::uint16_t*>(&Cr[row * kExpertBK + col]);
-                    store_vec(&As[row * kExpertBK + gemm_swz64(row, col)],
-                              q8_weight_pair(packed, scale));
+                    for (int group = 0; group < groups_per_tile; ++group) {
+                        const auto scale =
+                            static_cast<std::uint16_t>((scale_pair >> (group * 16)) & 0xffffu);
+                        const int col = group * 32 + half_lane * 2;
+                        const std::uint16_t packed =
+                            *reinterpret_cast<const std::uint16_t*>(&Cr[row * kExpertBK + col]);
+                        store_vec(&As[row * kExpertBK + gemm_swz64(row, col)],
+                                  q8_weight_pair(packed, scale));
+                    }
                 }
-            }
-        };
+            };
 
         stage_x(0, 0);
         stage_weight(0);
@@ -907,7 +1065,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
         for (int kt = 0; kt < kHidden / kExpertBK; ++kt) {
             const int stage = kt & 1;
             cp_wait<0>();
-            __syncthreads();
+            [[maybe_unused]] const bool saturated = staged.wait(stage);
             decode_weight(kt);
             __syncthreads();
 
@@ -919,10 +1077,19 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
             }
 
             if (warp * 8 < cols) {
+#if defined(NINFER_SM70_DEVICE)
+                volta.add(As, Bs[stage], warp * 8, saturated, [&](int c) -> const __nv_bfloat16* {
+                    return c < cols
+                               ? input +
+                                     static_cast<std::int64_t>(begin + column_base + c) * kHidden +
+                                     kt * kExpertBK
+                               : nullptr;
+                });
+#else
                 unsigned af[2][4][4];
                 unsigned bf[2][2];
                 auto load_fragments = [&](int slot, int ki) {
-#pragma unroll
+#    pragma unroll
                     for (int mi = 0; mi < 4; ++mi) {
                         const int row = mi * 16 + a_rowoff;
                         const int col = ki * 16 + a_coloff;
@@ -936,19 +1103,24 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
                                 smem_addr(&Bs[stage][brow * kExpertBK + gemm_swz64(brow, bcol)]));
                 };
                 load_fragments(0, 0);
-#pragma unroll
+#    pragma unroll
                 for (int ki = 0; ki < kExpertBK / 16; ++ki) {
                     const int slot = ki & 1;
                     if (ki + 1 < kExpertBK / 16) { load_fragments(slot ^ 1, ki + 1); }
                     mma_rows_bf16_column(af[slot], bf[slot][0], bf[slot][1],
                                       [&](int mi) -> float (&)[4] { return acc[mi]; });
                 }
+#endif
             }
         }
         cp_wait<0>();
         __syncthreads();
 
         if (warp * 8 < cols) {
+#if defined(NINFER_SM70_DEVICE)
+#    pragma unroll
+            for (int mi = 0; mi < 4; ++mi) { volta.to_m16n8(acc[mi], mi, 0); }
+#endif
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const int row0       = logical0 + mi * 16 + gid;
@@ -983,12 +1155,12 @@ struct Q5DownMma {
     __device__ static __forceinline__ void decode_eight(unsigned word, const std::uint8_t* high_chunk,
                                                         std::uint16_t scale_bits,
                                                         unsigned (&out)[4]) {
-#if defined(NINFER_SM75_DEVICE)
+#if defined(NINFER_F16_TILES)
         const unsigned high = high_chunk[0];
         Q5MmaDecodeAtom::decode_eight_f16(word, high, out);
         const __half2 scale = __half2half2(__ushort_as_half(scale_bits));
 #pragma unroll
-        for (int i = 0; i < 4; ++i) { out[i] = sm75::scaled_f16_codes(out[i], scale); }
+        for (int i = 0; i < 4; ++i) { out[i] = sm70::scaled_f16_codes(out[i], scale); }
 #else
         Q5MmaDecodeAtom::decode_eight(word, high_chunk, __half2float(__ushort_as_half(scale_bits)),
                                       out);
@@ -1004,12 +1176,12 @@ struct Q6DownMma {
     __device__ static __forceinline__ void decode_eight(unsigned word, const std::uint8_t* high_chunk,
                                                         std::uint16_t scale_bits,
                                                         unsigned (&out)[4]) {
-#if defined(NINFER_SM75_DEVICE)
+#if defined(NINFER_F16_TILES)
         const unsigned high = *reinterpret_cast<const std::uint16_t*>(high_chunk);
         Q6MmaDecodeAtom::decode_eight_f16(word, high, out);
         const __half2 scale = __half2half2(__ushort_as_half(scale_bits));
 #pragma unroll
-        for (int i = 0; i < 4; ++i) { out[i] = sm75::scaled_f16_codes(out[i], scale); }
+        for (int i = 0; i < 4; ++i) { out[i] = sm70::scaled_f16_codes(out[i], scale); }
 #else
         Q6MmaDecodeAtom::decode_eight(word, high_chunk, __half2float(__ushort_as_half(scale_bits)),
                                       out);
@@ -1037,12 +1209,12 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const int a_mat          = lane >> 3;
-    const int a_rin          = lane & 7;
-    const int a_rowoff       = a_rin + ((a_mat & 1) << 3);
-    const int a_coloff       = (a_mat >> 1) << 3;
-    const int b_rin          = lane & 7;
-    const int b_koff         = ((lane >> 3) & 1) << 3;
+    [[maybe_unused]] const int a_mat    = lane >> 3;
+    [[maybe_unused]] const int a_rin    = lane & 7;
+    [[maybe_unused]] const int a_rowoff = a_rin + ((a_mat & 1) << 3);
+    [[maybe_unused]] const int a_coloff = (a_mat >> 1) << 3;
+    [[maybe_unused]] const int b_rin    = lane & 7;
+    [[maybe_unused]] const int b_koff   = ((lane >> 3) & 1) << 3;
     const int gid            = lane >> 2;
     const int lid            = lane & 3;
     constexpr int row_blocks = kHidden / kExpertBM;
@@ -1062,6 +1234,10 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
         const int column_base = route_job_columns[route_job];
         const int cols        = count - column_base < ExpertBN ? count - column_base : ExpertBN;
         float acc[4][4]       = {};
+        ColumnStages staged;
+#if defined(NINFER_SM70_DEVICE)
+        VoltaSums<1> volta;
+#endif
 
         auto stage_scales = [&] {
             for (int row = tid; row < kExpertBM; row += ExpertThreads) {
@@ -1078,6 +1254,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
         };
 
         auto stage_inputs = [&](int stage, int kt) {
+            staged.start(stage);
             const int k0 = kt * kExpertBK;
             for (int item = tid; item < ExpertBN * (kExpertBK / 8); item += ExpertThreads) {
                 const int col        = item / (kExpertBK / 8);
@@ -1088,7 +1265,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
                     activation +
                     static_cast<std::int64_t>(col < cols ? packed_col : begin) * Intermediate +
                     k0 + k8 * 8;
-                cp_async_zfill<16, Cache::cg>(dst, src, col < cols ? 16 : 0);
+                staged.copy(stage, dst, src, col < cols);
             }
 
             for (int item = tid; item < kExpertBM * 2; item += ExpertThreads) {
@@ -1143,16 +1320,25 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
         for (int kt = 0; kt < Intermediate / kExpertBK; ++kt) {
             const int stage = kt & 1;
             cp_wait<kExpertStages - 1>();
-            __syncthreads();
+            [[maybe_unused]] const bool saturated = staged.wait(stage);
             decode_weight(stage, kt);
             __syncthreads();
 
             if (warp * 8 < cols) {
-#pragma unroll
+#if defined(NINFER_SM70_DEVICE)
+                volta.add(As, Bs[stage], warp * 8, saturated, [&](int c) -> const __nv_bfloat16* {
+                    return c < cols ? activation +
+                                          static_cast<std::int64_t>(begin + column_base + c) *
+                                              Intermediate +
+                                          kt * kExpertBK
+                                    : nullptr;
+                });
+#else
+#    pragma unroll
                 for (int ki = 0; ki < kExpertBK / 16; ++ki) {
                     unsigned af[4][4];
                     unsigned bf[2];
-#pragma unroll
+#    pragma unroll
                     for (int mi = 0; mi < 4; ++mi) {
                         const int row = mi * 16 + a_rowoff;
                         const int col = ki * 16 + a_coloff;
@@ -1166,6 +1352,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
                     mma_rows_bf16_column(af, bf[0], bf[1],
                                       [&](int mi) -> float (&)[4] { return acc[mi]; });
                 }
+#endif
             }
 
             __syncthreads();
@@ -1177,6 +1364,10 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
         __syncthreads();
 
         if (warp * 8 < cols) {
+#if defined(NINFER_SM70_DEVICE)
+#    pragma unroll
+            for (int mi = 0; mi < 4; ++mi) { volta.to_m16n8(acc[mi], mi, 0); }
+#endif
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
                 const int output_row0 = row0 + mi * 16 + gid;
@@ -1233,85 +1424,92 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
         const auto* scales = Indirect ? static_cast<const std::uint8_t*>(tables[(4 + 2) * kExperts + expert]) : bank_scales;
 
 
-    const int a_mat              = lane >> 3;
-    const int a_rin              = lane & 7;
-    const int a_rowoff           = a_rin + ((a_mat & 1) << 3);
-    const int a_coloff           = (a_mat >> 1) << 3;
-    const int b_rin              = lane & 7;
-    const int b_koff             = ((lane >> 3) & 1) << 3;
-    const int gid                = lane >> 2;
-    const int lid                = lane & 3;
-    constexpr int groups_per_row = Intermediate / 32;
+        [[maybe_unused]] const int a_mat    = lane >> 3;
+        [[maybe_unused]] const int a_rin    = lane & 7;
+        [[maybe_unused]] const int a_rowoff = a_rin + ((a_mat & 1) << 3);
+        [[maybe_unused]] const int a_coloff = (a_mat >> 1) << 3;
+        [[maybe_unused]] const int b_rin    = lane & 7;
+        [[maybe_unused]] const int b_koff   = ((lane >> 3) & 1) << 3;
+        const int gid                       = lane >> 2;
+        const int lid                       = lane & 3;
+        constexpr int groups_per_row        = Intermediate / 32;
 
-    const int column_iterations = Routed ? (count + kExpertBN - 1) / kExpertBN : 1;
-    for (int iteration = 0; iteration < column_iterations; ++iteration) {
-        const int column_base = iteration * kExpertBN;
-        const int cols        = count - column_base < kExpertBN ? count - column_base : kExpertBN;
-        float acc[4][4]       = {};
+        const int column_iterations = Routed ? (count + kExpertBN - 1) / kExpertBN : 1;
+        for (int iteration = 0; iteration < column_iterations; ++iteration) {
+            const int column_base = iteration * kExpertBN;
+            const int cols  = count - column_base < kExpertBN ? count - column_base : kExpertBN;
+            float acc[4][4] = {};
+            ColumnStages staged;
+#if defined(NINFER_SM70_DEVICE)
+            VoltaSums<1> volta;
+#endif
 
-        auto stage_x = [&](int stage, int kt) {
-            const int k0 = kt * kExpertBK;
-            for (int item = tid; item < kExpertBN * (kExpertBK / 8); item += kExpertThreads) {
-                const int col        = item / (kExpertBK / 8);
-                const int k8         = item - col * (kExpertBK / 8);
-                const int source_col = begin + column_base + col;
-                auto* dst            = &Bs[stage][col * kExpertBK + gemm_swz64(col, k8 * 8)];
-                const auto* src =
-                    input +
-                    static_cast<std::int64_t>(col < cols ? source_col : begin) * Intermediate +
-                    k0 + k8 * 8;
-                cp_async_zfill<16, Cache::cg>(dst, src, col < cols ? 16 : 0);
-            }
-        };
+            auto stage_x = [&](int stage, int kt) {
+                staged.start(stage);
+                const int k0 = kt * kExpertBK;
+                for (int item = tid; item < kExpertBN * (kExpertBK / 8); item += kExpertThreads) {
+                    const int col        = item / (kExpertBK / 8);
+                    const int k8         = item - col * (kExpertBK / 8);
+                    const int source_col = begin + column_base + col;
+                    auto* dst            = &Bs[stage][col * kExpertBK + gemm_swz64(col, k8 * 8)];
+                    const auto* src =
+                        input +
+                        static_cast<std::int64_t>(col < cols ? source_col : begin) * Intermediate +
+                        k0 + k8 * 8;
+                    staged.copy(stage, dst, src, col < cols);
+                }
+            };
 
-        auto stage_weight = [&](int kt) {
-            constexpr int groups_per_tile   = kExpertBK / 32;
-            constexpr int scale_cache_tiles = 8 / groups_per_tile;
-            const int group0                = kt * groups_per_tile;
-            for (int item = tid; item < kExpertBM * (kExpertBK / 16); item += kExpertThreads) {
-                const int row        = item / (kExpertBK / 16);
-                const int chunk      = item - row * (kExpertBK / 16);
-                const int global_row = (Routed && !Indirect ? expert * kHidden : 0) + row0 + row;
-                const std::int64_t gi =
-                    static_cast<std::int64_t>(global_row) * groups_per_row + group0;
-                cp_async<16, Cache::cg>(&Cr[row * kExpertBK + chunk * 16],
-                                        &codes[gi * 32 + chunk * 16]);
-            }
-            if ((kt % scale_cache_tiles) == 0) {
-                for (int row = tid; row < kExpertBM; row += kExpertThreads) {
-                    const int global_row = (Routed && !Indirect ? expert * kHidden : 0) + row0 + row;
+            auto stage_weight = [&](int kt) {
+                constexpr int groups_per_tile   = kExpertBK / 32;
+                constexpr int scale_cache_tiles = 8 / groups_per_tile;
+                const int group0                = kt * groups_per_tile;
+                for (int item = tid; item < kExpertBM * (kExpertBK / 16); item += kExpertThreads) {
+                    const int row   = item / (kExpertBK / 16);
+                    const int chunk = item - row * (kExpertBK / 16);
+                    const int global_row =
+                        (Routed && !Indirect ? expert * kHidden : 0) + row0 + row;
                     const std::int64_t gi =
                         static_cast<std::int64_t>(global_row) * groups_per_row + group0;
-                    cp_async<16, Cache::cg>(&Sr[row * 16], &scales[gi * 2]);
+                    cp_async<16, Cache::cg>(&Cr[row * kExpertBK + chunk * 16],
+                                            &codes[gi * 32 + chunk * 16]);
                 }
-            }
-        };
+                if ((kt % scale_cache_tiles) == 0) {
+                    for (int row = tid; row < kExpertBM; row += kExpertThreads) {
+                        const int global_row =
+                            (Routed && !Indirect ? expert * kHidden : 0) + row0 + row;
+                        const std::int64_t gi =
+                            static_cast<std::int64_t>(global_row) * groups_per_row + group0;
+                        cp_async<16, Cache::cg>(&Sr[row * 16], &scales[gi * 2]);
+                    }
+                }
+            };
 
-        auto decode_weight = [&](int kt) {
-            constexpr int groups_per_tile   = kExpertBK / 32;
-            constexpr int scale_cache_tiles = 8 / groups_per_tile;
-            const int scale_offset          = (kt % scale_cache_tiles) * groups_per_tile * 2;
-            const int half                  = lane >> 4;
-            const int half_lane             = lane & 15;
-            for (int row_pair = warp * 2; row_pair < kExpertBM; row_pair += kExpertWarps * 2) {
-                const int row = row_pair + half;
-                unsigned scale_pair =
-                    half_lane == 0
-                        ? *reinterpret_cast<const std::uint32_t*>(&Sr[row * 16 + scale_offset])
-                        : 0;
-                scale_pair = __shfl_sync(0xffffffffu, scale_pair, half * 16);
+            auto decode_weight = [&](int kt) {
+                constexpr int groups_per_tile   = kExpertBK / 32;
+                constexpr int scale_cache_tiles = 8 / groups_per_tile;
+                const int scale_offset          = (kt % scale_cache_tiles) * groups_per_tile * 2;
+                const int half                  = lane >> 4;
+                const int half_lane             = lane & 15;
+                for (int row_pair = warp * 2; row_pair < kExpertBM; row_pair += kExpertWarps * 2) {
+                    const int row = row_pair + half;
+                    unsigned scale_pair =
+                        half_lane == 0
+                            ? *reinterpret_cast<const std::uint32_t*>(&Sr[row * 16 + scale_offset])
+                            : 0;
+                    scale_pair = __shfl_sync(0xffffffffu, scale_pair, half * 16);
 #pragma unroll
-                for (int group = 0; group < groups_per_tile; ++group) {
-                    const auto scale =
-                        static_cast<std::uint16_t>((scale_pair >> (group * 16)) & 0xffffu);
-                    const int col     = group * 32 + half_lane * 2;
-                    const std::uint16_t packed =
-                        *reinterpret_cast<const std::uint16_t*>(&Cr[row * kExpertBK + col]);
-                    store_vec(&As[row * kExpertBK + gemm_swz64(row, col)],
-                              q8_weight_pair(packed, scale));
+                    for (int group = 0; group < groups_per_tile; ++group) {
+                        const auto scale =
+                            static_cast<std::uint16_t>((scale_pair >> (group * 16)) & 0xffffu);
+                        const int col = group * 32 + half_lane * 2;
+                        const std::uint16_t packed =
+                            *reinterpret_cast<const std::uint16_t*>(&Cr[row * kExpertBK + col]);
+                        store_vec(&As[row * kExpertBK + gemm_swz64(row, col)],
+                                  q8_weight_pair(packed, scale));
+                    }
                 }
-            }
-        };
+            };
 
         stage_x(0, 0);
         stage_weight(0);
@@ -1321,7 +1519,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
         for (int kt = 0; kt < Intermediate / kExpertBK; ++kt) {
             const int stage = kt & 1;
             cp_wait<0>();
-            __syncthreads();
+            [[maybe_unused]] const bool saturated = staged.wait(stage);
             decode_weight(kt);
             __syncthreads();
 
@@ -1333,10 +1531,19 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
             }
 
             if (warp * 8 < cols) {
+#if defined(NINFER_SM70_DEVICE)
+                volta.add(As, Bs[stage], warp * 8, saturated, [&](int c) -> const __nv_bfloat16* {
+                    return c < cols ? input +
+                                          static_cast<std::int64_t>(begin + column_base + c) *
+                                              Intermediate +
+                                          kt * kExpertBK
+                                    : nullptr;
+                });
+#else
                 unsigned af[2][4][4];
                 unsigned bf[2][2];
                 auto load_fragments = [&](int slot, int ki) {
-#pragma unroll
+#    pragma unroll
                     for (int mi = 0; mi < 4; ++mi) {
                         const int row = mi * 16 + a_rowoff;
                         const int col = ki * 16 + a_coloff;
@@ -1350,19 +1557,24 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
                                 smem_addr(&Bs[stage][brow * kExpertBK + gemm_swz64(brow, bcol)]));
                 };
                 load_fragments(0, 0);
-#pragma unroll
+#    pragma unroll
                 for (int ki = 0; ki < kExpertBK / 16; ++ki) {
                     const int slot = ki & 1;
                     if (ki + 1 < kExpertBK / 16) { load_fragments(slot ^ 1, ki + 1); }
                     mma_rows_bf16_column(af[slot], bf[slot][0], bf[slot][1],
                                       [&](int mi) -> float (&)[4] { return acc[mi]; });
                 }
+#endif
             }
         }
         cp_wait<0>();
         __syncthreads();
 
         if (warp * 8 < cols) {
+#if defined(NINFER_SM70_DEVICE)
+#    pragma unroll
+            for (int mi = 0; mi < 4; ++mi) { volta.to_m16n8(acc[mi], mi, 0); }
+#endif
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
                 const int output_row0 = row0 + mi * 16 + gid;

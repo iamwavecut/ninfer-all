@@ -523,7 +523,7 @@ constexpr std::array<RoutePattern, 3> kRoutePatterns{{
     {{{223, 191, 127, 63, 31, 17, 0, 255}}, -1},
 }};
 
-std::vector<float> make_input(int pattern) {
+std::vector<float> make_input(int pattern, bool large) {
     std::vector<float> input(kHidden);
     input[0] = 1.0f;
     for (int column = 1; column < kHidden; ++column) {
@@ -533,6 +533,12 @@ std::vector<float> make_input(int pattern) {
         input[kHidden - static_cast<int>(kRoutePatterns.size()) + static_cast<int>(marker)] = 0.0f;
     }
     input[kHidden - static_cast<int>(kRoutePatterns.size()) + pattern] = 1.0f;
+    // Values past FP16's largest, in which the tensor cores of some cards multiply. Every router
+    // row sums these three to zero, unless one of them saturates.
+    if (large) {
+        input[16] = 131072.0f;
+        input[8] = input[25] = 65536.0f;
+    }
     round_to_bf16(input);
     return input;
 }
@@ -846,15 +852,16 @@ quantized_weight::PackedWeight pack_expert(QType qtype, const std::vector<float>
 
 class SparseMoeFixture {
 public:
-    explicit SparseMoeFixture(const CodecProfile& profile, int top = kTopK, bool token_alpha = false)
-        : profile_(profile), top_(top), token_alpha_(token_alpha), router_(make_router(top)), router_bits_(bf16_bits(router_)),
-          device_router_(to_device(router_bits_)),
+    explicit SparseMoeFixture(const CodecProfile& profile, int top = kTopK,
+                              bool token_alpha = false, bool large_inputs = false)
+        : profile_(profile), top_(top), token_alpha_(token_alpha), router_(make_router(top)),
+          router_bits_(bf16_bits(router_)), device_router_(to_device(router_bits_)),
           routed_gate_(profile.routed_gate_up, kRoutedGateRows, kHidden, kIntermediate),
           routed_down_(profile.routed_down, kRoutedDownRows, kIntermediate, kHidden),
           shared_gate_(profile.shared, kSharedGateRows, kHidden, kIntermediate),
           shared_down_device_(profile.shared, kHidden, kIntermediate, kHidden) {
         for (int pattern = 0; pattern < static_cast<int>(kRoutePatterns.size()); ++pattern) {
-            inputs_.push_back(make_input(pattern));
+            inputs_.push_back(make_input(pattern, large_inputs));
             residuals_.push_back(make_residual(pattern));
         }
 
@@ -1574,6 +1581,13 @@ int main(int argc, char** argv) {
     for (const CodecProfile& profile : profiles) {
         if (wide_only && profile.routed_gate_up == QType::NVFP4 && !nvfp4_prefill) { continue; }
         failures += run_profile(profile, streamed);
+    }
+    if (!streamed && !wide_only) {
+        for (const CodecProfile& profile : profiles) {
+            SparseMoeFixture fixture(profile, kTopK, false, true);
+            failures += fixture.run(2, 0, false);
+            if (profile.routed_gate_up != QType::NVFP4) { failures += fixture.run(64, 0, false); }
+        }
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sparse_moe correctness\n";
     return failures == 0 ? 0 : 1;

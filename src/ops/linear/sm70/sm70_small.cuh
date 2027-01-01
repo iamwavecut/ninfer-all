@@ -21,6 +21,7 @@
 // stored in the same order: the prepared FP16 plane of wider calls (convert_activation_p8), and the
 // shared-memory stage of direct BF16 calls.
 
+#include "ops/common/sm70_f16_tile.cuh"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_bf16_f16.cuh"
 #include "ops/linear/sm70/sm70_gemm.h"
@@ -40,23 +41,6 @@ inline constexpr int kSmallWarps     = 8;
 inline constexpr int kSmallWideWarps = 16;
 inline constexpr int kSmallTileRows  = 32;
 inline constexpr int kSmallChunk     = 64; // the K granularity every format's chunk divides
-
-__device__ __forceinline__ void hmma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0,
-                                        unsigned b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750)
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
-                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
-                   "+f"(c[6]), "+f"(c[7])
-                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-#else
-    (void)c;
-    (void)a0;
-    (void)a1;
-    (void)b0;
-    (void)b1;
-#endif
-}
 
 __device__ __forceinline__ unsigned half2_bits(__half2 value) {
     return *reinterpret_cast<const unsigned*>(&value);
