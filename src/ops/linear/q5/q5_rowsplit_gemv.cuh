@@ -142,12 +142,13 @@ __device__ __forceinline__ float q5_gemv_consume_tile(const __nv_bfloat162* __re
         // Weight ordering is unchanged: bit-pair `pair` carries weights `pair` and `pair + 4`,
         // which under this file's convention are the same k as before.
         const std::uint32_t high_inv = high ^ 0xffu;
-        float group_acc              = 0.0f;
+        const CodeBias bias(16);
+        float group_acc = 0.0f;
 #pragma unroll
         for (int pair = 0; pair < kWeightsPerLane / 2; ++pair) {
             std::uint32_t bits = ((word >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
             bits |= (((high_inv >> pair) & 1u) << 4) | (((high_inv >> (pair + 4)) & 1u) << 20);
-            const float2 q = unbiased_codes(bits, 16);
+            const float2 q = bias.remove(bits);
             group_acc      = fmaf(q.x, xs[pair], group_acc);
             group_acc      = fmaf(q.y, xs[pair + 4], group_acc);
         }

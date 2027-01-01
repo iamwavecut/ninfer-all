@@ -32,11 +32,12 @@ struct Q6SimtDecodeAtom {
                                                         float (&weights)[8]) {
         const std::uint32_t high = static_cast<std::uint32_t>(high_bits) ^ 0xaaaau;
         const float scale        = __half2float(__ushort_as_half(scale_bits));
+        const CodeBias bias(32);
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
             std::uint32_t bits = ((packed >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
             bits |= (((high >> (2 * pair)) & 3u) << 4) | (((high >> (2 * pair + 8)) & 3u) << 20);
-            const float2 values = unbiased_codes(bits, 32);
+            const float2 values = bias.remove(bits);
             weights[pair]       = values.x * scale;
             weights[pair + 4]   = values.y * scale;
         }

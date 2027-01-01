@@ -69,6 +69,7 @@ consume_tile(const __nv_bfloat16* __restrict__ x, int k, const uint4* s_code, co
     const auto* scale16           = reinterpret_cast<const std::uint16_t*>(s_scale);
     const int sub                 = lane / kLanesPerGroup;
     const int pos                 = lane % kLanesPerGroup;
+    const CodeBias bias(32);
 #pragma unroll
     for (int step = 0; step < kGroupsPerTile / kGroupsPerStep; ++step) {
         const int tg             = step * kGroupsPerStep + sub;
@@ -83,7 +84,7 @@ consume_tile(const __nv_bfloat16* __restrict__ x, int k, const uint4* s_code, co
         for (int pair = 0; pair < 4; ++pair) {
             std::uint32_t bits = ((word >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
             bits |= (((high >> (2 * pair)) & 3u) << 4) | (((high >> (2 * pair + 8)) & 3u) << 20);
-            const float2 values = unbiased_codes(bits, 32);
+            const float2 values = bias.remove(bits);
             q[pair]             = values.x;
             q[pair + 4]         = values.y;
         }

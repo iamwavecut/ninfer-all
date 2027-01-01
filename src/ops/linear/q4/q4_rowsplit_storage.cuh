@@ -21,10 +21,11 @@ struct Q4SimtDecodeAtom {
     decode_eight(std::uint32_t packed, std::uint16_t scale_bits, float (&weights)[8]) {
         const std::uint32_t word = packed ^ 0x88888888u;
         const float scale        = __half2float(__ushort_as_half(scale_bits));
+        const CodeBias bias(8);
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
             const std::uint32_t bits = ((word >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
-            const float2 values      = unbiased_codes(bits, 8);
+            const float2 values      = bias.remove(bits);
             weights[pair]            = values.x * scale;
             weights[pair + 4]        = values.y * scale;
         }
