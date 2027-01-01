@@ -4,7 +4,9 @@
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "ops/sparse_moe/policy.h"
+#include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -26,7 +28,11 @@ CodecPrefillPolicy codec_prefill_policy(QType routed_gate_up, QType routed_down)
         }
     }
     if (routed_gate_up == QType::Q8_G32_FP16 && routed_down == QType::Q8_G32_FP16) {
-        return {kSparseMoePrefillQ8Q8Min, "sparse_moe/prefill/q8-q8"};
+        // The prefill tiles are BF16 tensor-core products. Cards without those form them from
+        // slower ones, and Small-T stays ahead for every count that it takes.
+        const bool tiles = !current_device_pre_turing() && !current_device_turing();
+        return {tiles ? kSparseMoePrefillQ8Q8Min : kSparseMoeSmallTMax + 1,
+                "sparse_moe/prefill/q8-q8"};
     }
     if (routed_gate_up == QType::NVFP4 && routed_down == QType::NVFP4) {
         return {kSparseMoePrefillNvfp4Min, "sparse_moe/prefill/nvfp4"};
