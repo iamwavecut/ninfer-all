@@ -23,6 +23,7 @@
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/sm75_f16_mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -43,26 +44,6 @@ __device__ __forceinline__ std::uint32_t pack_attention_p(float lo, float hi) {
 }
 
 #if defined(NINFER_SM75_FORMS)
-namespace sm75 {
-
-// Both BF16 halves are below 2^16 in magnitude (a biased exponent of at most 142; zero and BF16
-// subnormals included), so their FP16 roundings are finite.
-__device__ __forceinline__ bool bf16x2_fits_fp16(unsigned x) {
-    return ((x >> 7) & 0xffu) <= 142u && ((x >> 23) & 0xffu) <= 142u;
-}
-
-// Each BF16 half below 2^16 as its FP16 rounding (still a BF16 value: at most eight significant
-// bits), a larger one unchanged.
-__device__ __forceinline__ unsigned bf16x2_fp16_rounded(unsigned x) {
-    const auto rounded = [](unsigned bits) {
-        if (((bits >> 7) & 0xffu) > 142u) { return bits; }
-        return __float_as_uint(__half2float(__float2half_rn(__uint_as_float(bits << 16)))) >> 16;
-    };
-    return rounded(x & 0xffffu) | (rounded(x >> 16) << 16);
-}
-
-} // namespace sm75
-
 // m16n8k16 with FP16 A and BF16 B. B runs on FP16 m16n8k8 where it is exactly an FP16 value; the
 // outputs of a column that holds another value take the FP32 product of the same operands, so an
 // output's bits depend on its own column alone (sm75::take_inexact_outputs).
@@ -108,24 +89,6 @@ __device__ __forceinline__ void mma_bf16_rounded(float& c0, float& c1, float& c2
             sm75::bf16x2_fp16_rounded(a2), sm75::bf16x2_fp16_rounded(a3),
             sm75::bf16x2_fp16_rounded(b0), sm75::bf16x2_fp16_rounded(b1));
         sm75::take_inexact_outputs(c0, c1, c2, c3, exact, rows_lo, rows_hi, cols);
-    }
-}
-
-// mma_f16_bf16 as the causal-cache kernels multiply P and V: every value of B below 2^16 as its
-// FP16 rounding, on FP16 m16n8k8 for the columns that fit FP16 and in FP32 for the others.
-__device__ __forceinline__ void mma_f16_bf16_rounded(float& c0, float& c1, float& c2, float& c3,
-                                                     unsigned a0, unsigned a1, unsigned a2,
-                                                     unsigned a3, unsigned b0, unsigned b1) {
-    constexpr unsigned kAll = 0xffffffffu;
-    const unsigned cols =
-        __ballot_sync(kAll, sm75::bf16x2_fits_fp16(b0) && sm75::bf16x2_fits_fp16(b1));
-    const float4 acc = make_float4(c0, c1, c2, c3);
-    sm75::mma_f16_k8(c0, c1, c2, c3, a0, a1, sm75::bf16x2_to_half2(b0));
-    sm75::mma_f16_k8(c0, c1, c2, c3, a2, a3, sm75::bf16x2_to_half2(b1));
-    if (cols != kAll) {
-        const float4 exact = sm75::mma_k16_fp32<pre_sm80::F16Operands, pre_sm80::Bf16Operands>(
-            acc, a0, a1, a2, a3, sm75::bf16x2_fp16_rounded(b0), sm75::bf16x2_fp16_rounded(b1));
-        sm75::take_inexact_outputs(c0, c1, c2, c3, exact, kAll, kAll, cols);
     }
 }
 

@@ -148,17 +148,16 @@ __global__ void grouped_a16(const void* input, const Weight* first, const Weight
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const int column = group * 32 + half * 16 + quarter * 2;
-            const unsigned a0 = weight_pair<Format, K>(first[selected.x], row, column, w0);
-            const unsigned a1 = weight_pair<Format, K>(first[selected.x], row + 8, column, w1);
-            const unsigned a2 = weight_pair<Format, K>(first[selected.x], row, column + 8, unused);
-            const unsigned a3 = weight_pair<Format, K>(first[selected.x], row + 8, column + 8, unused);
-            unsigned b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-            if constexpr (Fused) {
-                b0 = weight_pair<Format, K>(second[selected.x], row, column, u0);
-                b1 = weight_pair<Format, K>(second[selected.x], row + 8, column, u1);
-                b2 = weight_pair<Format, K>(second[selected.x], row, column + 8, unused);
-                b3 = weight_pair<Format, K>(second[selected.x], row + 8, column + 8, unused);
-            }
+            unsigned rows[Fused ? 2 : 1][4];
+            const auto load_rows = [&](const Weight& w, unsigned (&to)[4], float& upper_scale,
+                                       float& lower_scale) {
+                to[0] = bf16_row_operand(weight_pair<Format, K>(w, row, column, upper_scale));
+                to[1] = bf16_row_operand(weight_pair<Format, K>(w, row + 8, column, lower_scale));
+                to[2] = bf16_row_operand(weight_pair<Format, K>(w, row, column + 8, unused));
+                to[3] = bf16_row_operand(weight_pair<Format, K>(w, row + 8, column + 8, unused));
+            };
+            load_rows(first[selected.x], rows[0], w0, w1);
+            if constexpr (Fused) { load_rows(second[selected.x], rows[1], u0, u1); }
 #pragma unroll
             for (int nt = 0; nt < kMmaColumns / 8; ++nt) {
                 if (pairs[nt * 8] < 0) { continue; }
@@ -170,16 +169,9 @@ __global__ void grouped_a16(const void* input, const Weight* first, const Weight
                     activation_pair<Middle>(input, at, x0, l0);
                     activation_pair<Middle>(input, at + 8, x1, l1);
                 }
-                mma_bf16(sums[nt][0], sums[nt][1], sums[nt][2], sums[nt][3],
-                         a0, a1, a2, a3, x0, x1);
-                if constexpr (!Middle) {
-                    mma_bf16(sums[nt][0], sums[nt][1], sums[nt][2], sums[nt][3],
-                             a0, a1, a2, a3, l0, l1);
-                }
-                if constexpr (Fused) {
-                    mma_bf16(upper[nt][0], upper[nt][1], upper[nt][2], upper[nt][3],
-                             b0, b1, b2, b3, x0, x1);
-                }
+                const auto to = [&](int i) -> float (&)[4] { return i == 0 ? sums[nt] : upper[nt]; };
+                mma_rows_bf16_column(rows, x0, x1, to);
+                if constexpr (!Middle) { mma_rows_bf16_column(rows, l0, l1, to); }
             }
         }
 #pragma unroll

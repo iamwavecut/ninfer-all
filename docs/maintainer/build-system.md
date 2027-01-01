@@ -89,6 +89,10 @@ are the same on every tier:
 - The wide hyper-connection reads and the routers' prompt calls multiply BF16 matrices and
   activations as their FP16 values, as on Volta (`sm70::bf16_product`): a value below 2^-14 changes
   by at most 2^-25, and what saturation takes from an activation of 2^16 or more is added in FP32.
+- The prompt products of `sparse_moe` and the BF16-input products of `moe_experts_native` keep their
+  weights in FP16 (`ops/common/sm75_f16_mma.cuh`): a stored code times its group's binary16 scale is
+  rounded to FP16 once, where the other images round it to BF16. Activations are multiplied as their
+  FP16 roundings, and a column that holds a value of 2^16 or more takes the FP32 product.
 - An FP16-accumulated product (`mma_f16_f16acc`) rounds its partial sum to FP16 once more per
   16-value step, because it runs as two 8-value steps.
 

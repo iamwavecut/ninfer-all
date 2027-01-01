@@ -105,6 +105,31 @@ struct Q5MmaDecodeAtom {
     }
 #endif
 
+#if defined(NINFER_SM75_FORMS)
+    // The unscaled codes as FP16 pairs, for Turing's FP16 MMA: the code in the mantissa of FP16 1024.0
+    // less 1040, formed by native FP16 arithmetic where Turing has no BF16 arithmetic.
+    static __device__ __forceinline__ void decode_eight_f16(unsigned word, unsigned high,
+                                                            unsigned (&out)[4]) {
+        const unsigned kMagic = 0x64006400u; // fp16 1024.0 in both halves
+        const unsigned kBias  = 0x64106410u; // fp16 1040.0 in both halves
+        const unsigned lo     = word & 0x0f0f0f0fu;
+        const unsigned hi     = (word >> 4) & 0x0f0f0f0fu;
+        unsigned even         = __byte_perm(lo, hi, 0x5140);
+        unsigned odd          = __byte_perm(lo, hi, 0x7362);
+        const unsigned inv    = ~high;
+        even |= (((inv & 0xfu) * 0x00204081u) & 0x01010101u) << 4;
+        odd |= ((((inv >> 4) & 0xfu) * 0x00204081u) & 0x01010101u) << 4;
+        const unsigned biased[4] = {
+            __byte_perm(even, kMagic, 0x7150), __byte_perm(even, kMagic, 0x7372),
+            __byte_perm(odd, kMagic, 0x7150), __byte_perm(odd, kMagic, 0x7372)};
+#    pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const __half2 value = __hsub2(half2_from_bits(biased[j]), half2_from_bits(kBias));
+            out[j]              = *reinterpret_cast<const unsigned*>(&value);
+        }
+    }
+#endif
+
     // Four packed bytes plus its high-bit byte -> four bf16 pairs, in weight order; out[i] holds
     // the pair decode_pair produces at lane = 4 * chunk + i.
     static __device__ __forceinline__ void

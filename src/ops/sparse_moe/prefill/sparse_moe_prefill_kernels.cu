@@ -12,6 +12,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/rowsplit_mma.cuh"
+#include "ops/common/sm75_f16_mma.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_geometry.h"
 #include "ops/linear/nvfp4/nvfp4_output.cuh"
@@ -50,6 +51,39 @@ constexpr int kRouterThreads = 32 * kRouterWarps;
 
 constexpr int kRouterSimtThreads   = 256;
 constexpr int kRouterSimtMaxTokens = 16;
+
+// The weight operands of the cooperative products below, in the form mma_rows_bf16_column takes them
+// (BF16, or FP16 in a Turing image): eight router weights, and two Q8 codes times their group's
+// binary16 scale.
+__device__ __forceinline__ void stage_router_weights(__nv_bfloat16* dst, const __nv_bfloat16* src,
+                                                     bool present) {
+#if defined(NINFER_SM75_DEVICE)
+    const uint4 w = present ? load_vec<uint4>(src) : make_uint4(0, 0, 0, 0);
+    store_vec(dst, make_uint4(bf16_row_operand(w.x), bf16_row_operand(w.y), bf16_row_operand(w.z),
+                              bf16_row_operand(w.w)));
+#else
+    cp_async_zfill<16, Cache::cg>(dst, src, present ? 16 : 0);
+#endif
+}
+
+__device__ __forceinline__ unsigned q8_weight_pair(std::uint16_t codes, std::uint16_t scale_bits) {
+#if defined(NINFER_SM75_DEVICE)
+    // 1024 + (q ^ 128) less 1152, exact in FP16.
+    const unsigned biased  = codes ^ 0x8080u;
+    const __half2 unscaled = __hsub2(
+        half2_from_bits((biased & 0xffu) | ((biased & 0xff00u) << 8) | 0x64006400u),
+        half2_from_bits(0x64806480u));
+    return sm75::scaled_f16_codes(load_vec<std::uint32_t>(&unscaled),
+                                  __half2half2(__ushort_as_half(scale_bits)));
+#else
+    const float scale          = __half2float(__ushort_as_half(scale_bits));
+    const int q0               = static_cast<int>(static_cast<std::int8_t>(codes & 0xffu));
+    const int q1               = static_cast<int>(static_cast<std::int8_t>(codes >> 8));
+    const __nv_bfloat162 value = __floats2bfloat162_rn(static_cast<float>(q0) * scale,
+                                                       static_cast<float>(q1) * scale);
+    return load_vec<std::uint32_t>(&value);
+#endif
+}
 
 // One CTA per router row. The tile of the MMA router is 16 rows, which is right for a chunk and
 // leaves 17 CTAs for a decode step; this leaves 257 and streams one weight row per CTA.
@@ -143,7 +177,7 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
             const auto* src = weight +
                               static_cast<std::int64_t>(rr < kRouterRows ? rr : 0) * kHidden + k0 +
                               k8 * 8;
-            cp_async_zfill<16, Cache::cg>(dst, src, rr < kRouterRows ? 16 : 0);
+            stage_router_weights(dst, src, rr < kRouterRows);
         }
         for (int item = tid; item < kRouterBN * (kRouterBK / 8); item += kRouterThreads) {
             const int col = item / (kRouterBK / 8);
@@ -177,17 +211,17 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
 
 #pragma unroll
         for (int ki = 0; ki < kRouterBK / 16; ++ki) {
-            unsigned af[4];
+            unsigned af[1][4];
             unsigned bf[2];
             const int arow = a_rowoff;
             const int acol = ki * 16 + a_coloff;
             const int brow = warp * 8 + b_rin;
             const int bcol = ki * 16 + b_koff;
-            ldmatrix_x4(af[0], af[1], af[2], af[3],
+            ldmatrix_x4(af[0][0], af[0][1], af[0][2], af[0][3],
                         smem_addr(&Ws[stage][arow * kRouterBK + gemm_swz64(arow, acol)]));
             ldmatrix_x2(bf[0], bf[1],
                         smem_addr(&Xs[stage][brow * kRouterBK + gemm_swz64(brow, bcol)]));
-            mma_bf16(acc[0], acc[1], acc[2], acc[3], af[0], af[1], af[2], af[3], bf[0], bf[1]);
+            mma_rows_bf16_column(af, bf[0], bf[1], [&](int) -> float (&)[4] { return acc; });
         }
 
         __syncthreads();
@@ -635,8 +669,13 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                 const int row   = item / CodeChunksPerRow;
                 const int chunk = item - row * CodeChunksPerRow;
                 unsigned decoded[4];
-                Q4MmaDecodeAtom::decode_eight(
-                    *reinterpret_cast<const unsigned*>(&Cr[stage][row * 32 + chunk * 4]), decoded);
+                const unsigned packed =
+                    *reinterpret_cast<const unsigned*>(&Cr[stage][row * 32 + chunk * 4]);
+#if defined(NINFER_SM75_DEVICE)
+                Q4MmaDecodeAtom::decode_eight_f16(packed, decoded);
+#else
+                Q4MmaDecodeAtom::decode_eight(packed, decoded);
+#endif
                 store_vec(&As[row * kExpertBK + gemm_swz64(row, chunk * 8)],
                           make_int4(static_cast<int>(decoded[0]), static_cast<int>(decoded[1]),
                                     static_cast<int>(decoded[2]), static_cast<int>(decoded[3])));
@@ -679,12 +718,9 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                         ldmatrix_x2(
                             bf[ni][0], bf[ni][1],
                             smem_addr(&Bs[stage][brow * kExpertBK + gemm_swz64(brow, bcol)]));
-#pragma unroll
-                        for (int mi = 0; mi < 4; ++mi) {
-                            mma_bf16(partial[mi][ni][0], partial[mi][ni][1], partial[mi][ni][2],
-                                     partial[mi][ni][3], af[mi][0], af[mi][1], af[mi][2], af[mi][3],
-                                     bf[ni][0], bf[ni][1]);
-                        }
+                        mma_rows_bf16_column(
+                            af, bf[ni][0], bf[ni][1],
+                            [&](int mi) -> float (&)[4] { return partial[mi][ni]; });
                     }
                 }
 #pragma unroll
@@ -852,16 +888,13 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
                 scale_pair = __shfl_sync(0xffffffffu, scale_pair, half * 16);
 #pragma unroll
                 for (int group = 0; group < groups_per_tile; ++group) {
-                    const float scale = __half2float(__ushort_as_half(
-                        static_cast<std::uint16_t>((scale_pair >> (group * 16)) & 0xffffu)));
+                    const auto scale =
+                        static_cast<std::uint16_t>((scale_pair >> (group * 16)) & 0xffffu);
                     const int col     = group * 32 + half_lane * 2;
                     const std::uint16_t packed =
                         *reinterpret_cast<const std::uint16_t*>(&Cr[row * kExpertBK + col]);
-                    const int q0 = static_cast<int>(static_cast<std::int8_t>(packed & 0xffu));
-                    const int q1 = static_cast<int>(static_cast<std::int8_t>(packed >> 8));
-                    const __nv_bfloat162 value = __floats2bfloat162_rn(
-                        static_cast<float>(q0) * scale, static_cast<float>(q1) * scale);
-                    store_vec(&As[row * kExpertBK + gemm_swz64(row, col)], value);
+                    store_vec(&As[row * kExpertBK + gemm_swz64(row, col)],
+                              q8_weight_pair(packed, scale));
                 }
             }
         };
@@ -907,12 +940,8 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
                 for (int ki = 0; ki < kExpertBK / 16; ++ki) {
                     const int slot = ki & 1;
                     if (ki + 1 < kExpertBK / 16) { load_fragments(slot ^ 1, ki + 1); }
-#pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
-                        mma_bf16(acc[mi][0], acc[mi][1], acc[mi][2], acc[mi][3], af[slot][mi][0],
-                                 af[slot][mi][1], af[slot][mi][2], af[slot][mi][3], bf[slot][0],
-                                 bf[slot][1]);
-                    }
+                    mma_rows_bf16_column(af[slot], bf[slot][0], bf[slot][1],
+                                      [&](int mi) -> float (&)[4] { return acc[mi]; });
                 }
             }
         }
@@ -951,9 +980,19 @@ struct Q5DownMma {
     static constexpr int kHighBytes    = Q5RowSplitStorage::kHighBytesPerGroup;
     static constexpr int kHighPerChunk = Q5RowSplitStorage::kHighBytesPerChunk;
 
-    __device__ static __forceinline__ void
-    decode_eight(unsigned word, const std::uint8_t* high_chunk, float scale, unsigned (&out)[4]) {
-        Q5MmaDecodeAtom::decode_eight(word, high_chunk, scale, out);
+    __device__ static __forceinline__ void decode_eight(unsigned word, const std::uint8_t* high_chunk,
+                                                        std::uint16_t scale_bits,
+                                                        unsigned (&out)[4]) {
+#if defined(NINFER_SM75_DEVICE)
+        const unsigned high = high_chunk[0];
+        Q5MmaDecodeAtom::decode_eight_f16(word, high, out);
+        const __half2 scale = __half2half2(__ushort_as_half(scale_bits));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { out[i] = sm75::scaled_f16_codes(out[i], scale); }
+#else
+        Q5MmaDecodeAtom::decode_eight(word, high_chunk, __half2float(__ushort_as_half(scale_bits)),
+                                      out);
+#endif
     }
 };
 
@@ -962,9 +1001,19 @@ struct Q6DownMma {
     static constexpr int kHighBytes    = Q6RowSplitStorage::kHighBytesPerGroup;
     static constexpr int kHighPerChunk = Q6RowSplitStorage::kHighBytesPerChunk;
 
-    __device__ static __forceinline__ void
-    decode_eight(unsigned word, const std::uint8_t* high_chunk, float scale, unsigned (&out)[4]) {
-        Q6MmaDecodeAtom::decode_eight(word, high_chunk, scale, out);
+    __device__ static __forceinline__ void decode_eight(unsigned word, const std::uint8_t* high_chunk,
+                                                        std::uint16_t scale_bits,
+                                                        unsigned (&out)[4]) {
+#if defined(NINFER_SM75_DEVICE)
+        const unsigned high = *reinterpret_cast<const std::uint16_t*>(high_chunk);
+        Q6MmaDecodeAtom::decode_eight_f16(word, high, out);
+        const __half2 scale = __half2half2(__ushort_as_half(scale_bits));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { out[i] = sm75::scaled_f16_codes(out[i], scale); }
+#else
+        Q6MmaDecodeAtom::decode_eight(word, high_chunk, __half2float(__ushort_as_half(scale_bits)),
+                                      out);
+#endif
     }
 };
 
@@ -1070,8 +1119,8 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
             for (int item = tid; item < kExpertBM * CodeChunksPerRow; item += ExpertThreads) {
                 const int row     = item / CodeChunksPerRow;
                 const int chunk   = item - row * CodeChunksPerRow;
-                const float scale = __half2float(__ushort_as_half(
-                    *reinterpret_cast<const std::uint16_t*>(&Sr[(row * GroupsPerRow + kt) * 2])));
+                const std::uint16_t scale =
+                    *reinterpret_cast<const std::uint16_t*>(&Sr[(row * GroupsPerRow + kt) * 2]);
                 unsigned decoded[4];
                 Codec::decode_eight(
                     *reinterpret_cast<const unsigned*>(&Cr[stage][row * 32 + chunk * 4]),
@@ -1114,11 +1163,8 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
                     const int bcol = ki * 16 + b_koff;
                     ldmatrix_x2(bf[0], bf[1],
                                 smem_addr(&Bs[stage][brow * kExpertBK + gemm_swz64(brow, bcol)]));
-#pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
-                        mma_bf16(acc[mi][0], acc[mi][1], acc[mi][2], acc[mi][3], af[mi][0],
-                                 af[mi][1], af[mi][2], af[mi][3], bf[0], bf[1]);
-                    }
+                    mma_rows_bf16_column(af, bf[0], bf[1],
+                                      [&](int mi) -> float (&)[4] { return acc[mi]; });
                 }
             }
 
@@ -1256,16 +1302,13 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
                 scale_pair = __shfl_sync(0xffffffffu, scale_pair, half * 16);
 #pragma unroll
                 for (int group = 0; group < groups_per_tile; ++group) {
-                    const float scale = __half2float(__ushort_as_half(
-                        static_cast<std::uint16_t>((scale_pair >> (group * 16)) & 0xffffu)));
+                    const auto scale =
+                        static_cast<std::uint16_t>((scale_pair >> (group * 16)) & 0xffffu);
                     const int col     = group * 32 + half_lane * 2;
                     const std::uint16_t packed =
                         *reinterpret_cast<const std::uint16_t*>(&Cr[row * kExpertBK + col]);
-                    const int q0 = static_cast<int>(static_cast<std::int8_t>(packed & 0xffu));
-                    const int q1 = static_cast<int>(static_cast<std::int8_t>(packed >> 8));
-                    const __nv_bfloat162 value = __floats2bfloat162_rn(
-                        static_cast<float>(q0) * scale, static_cast<float>(q1) * scale);
-                    store_vec(&As[row * kExpertBK + gemm_swz64(row, col)], value);
+                    store_vec(&As[row * kExpertBK + gemm_swz64(row, col)],
+                              q8_weight_pair(packed, scale));
                 }
             }
         };
@@ -1311,12 +1354,8 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_down_
                 for (int ki = 0; ki < kExpertBK / 16; ++ki) {
                     const int slot = ki & 1;
                     if (ki + 1 < kExpertBK / 16) { load_fragments(slot ^ 1, ki + 1); }
-#pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
-                        mma_bf16(acc[mi][0], acc[mi][1], acc[mi][2], acc[mi][3], af[slot][mi][0],
-                                 af[slot][mi][1], af[slot][mi][2], af[slot][mi][3], bf[slot][0],
-                                 bf[slot][1]);
-                    }
+                    mma_rows_bf16_column(af[slot], bf[slot][0], bf[slot][1],
+                                      [&](int mi) -> float (&)[4] { return acc[mi]; });
                 }
             }
         }

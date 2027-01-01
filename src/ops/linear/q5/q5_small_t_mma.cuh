@@ -18,6 +18,7 @@
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/small_t_layout.cuh"
+#include "ops/linear/q5/q5_rowsplit_storage.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -90,31 +91,6 @@ __device__ __forceinline__ void q5_small_t_decode_eight(unsigned word, unsigned 
         out[j]                     = *reinterpret_cast<const unsigned*>(&value);
     }
 }
-
-#if defined(NINFER_SM75_FORMS)
-// q5_small_t_decode_eight as FP16 pairs, for Turing's FP16 MMA: v in the mantissa of FP16 1024.0
-// less 1040, the same codes, formed by native FP16 arithmetic where Turing has no BF16 arithmetic.
-__device__ __forceinline__ void q5_small_t_decode_eight_f16(unsigned word, unsigned high,
-                                                            unsigned (&out)[4]) {
-    const unsigned kMagic = 0x64006400u; // fp16 1024.0 in both halves
-    const unsigned kBias  = 0x64106410u; // fp16 1040.0 in both halves
-    const unsigned lo     = word & 0x0f0f0f0fu;
-    const unsigned hi     = (word >> 4) & 0x0f0f0f0fu;
-    unsigned even         = __byte_perm(lo, hi, 0x5140);
-    unsigned odd          = __byte_perm(lo, hi, 0x7362);
-    const unsigned inv    = ~high;
-    even |= (((inv & 0xfu) * 0x00204081u) & 0x01010101u) << 4;
-    odd |= ((((inv >> 4) & 0xfu) * 0x00204081u) & 0x01010101u) << 4;
-    const unsigned biased[4] = {
-        __byte_perm(even, kMagic, 0x7150), __byte_perm(even, kMagic, 0x7372),
-        __byte_perm(odd, kMagic, 0x7150), __byte_perm(odd, kMagic, 0x7372)};
-#    pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const __half2 value = __hsub2(half2_from_bits(biased[j]), half2_from_bits(kBias));
-        out[j]              = *reinterpret_cast<const unsigned*>(&value);
-    }
-}
-#endif
 
 // Rows: output rows. K: reduction length, a multiple of the slab (64 * KWarps), or zero to read it
 // from `input_rows` (a runtime shape, such as a tensor-parallel rank's share). XCols: activation
@@ -252,9 +228,9 @@ __launch_bounds__(256, resident_ctas_bound(256, KWarps < 8 || XCols >= 32
             unsigned h_top[kTpw][4], h_bot[kTpw][4];
 #    pragma unroll
             for (int t = 0; t < kTpw; ++t) {
-                q5_small_t_decode_eight_f16(half == 0 ? top[t].x : top[t].y,
+                Q5MmaDecodeAtom::decode_eight_f16(half == 0 ? top[t].x : top[t].y,
                                             (top_high[t] >> (8 * half)) & 0xffu, h_top[t]);
-                q5_small_t_decode_eight_f16(half == 0 ? bot[t].x : bot[t].y,
+                Q5MmaDecodeAtom::decode_eight_f16(half == 0 ? bot[t].x : bot[t].y,
                                             (bot_high[t] >> (8 * half)) & 0xffu, h_bot[t]);
             }
 #    pragma unroll
