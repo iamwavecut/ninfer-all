@@ -84,7 +84,9 @@ vcpkg and read more formats; PNG images decode without FFmpeg there. On every bu
 its own pixels: a playlist or another text that names files or addresses gets the same HTTP 400.
 
 A JPEG, PNG or WebP image with an Exif orientation reaches the model upright, as a viewer shows it.
-A transparent image or animation reaches it over white, on every platform.
+A transparent image or animation reaches it over white, on every platform. Colors stored at half
+resolution (4:2:0 and 4:2:2 in JPEG, WebP and video) are interpolated between their samples, as Pillow
+does, and video is converted with the color matrix and range it states.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. The Vision tower encodes a
