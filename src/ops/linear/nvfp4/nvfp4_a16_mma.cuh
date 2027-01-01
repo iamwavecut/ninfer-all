@@ -95,17 +95,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         for (int item = tid; item < BM * (BK / 32); item += THREADS) {
             const int row = item / (BK / 32), chunk = item % (BK / 32);
             const int parent = row_policy.weight_row(row_begin, row, M);
-            cp_async<16, Schedule::kWeightCache>(code_shared + row * (BK / 2) + chunk * 16,
-                                                 weight_codes +
-                                                     static_cast<std::int64_t>(parent) * (K / 2) +
-                                                     k_begin / 2 + chunk * 16);
+            cp_async_once<16, Schedule::kWeightCache>(
+                code_shared + row * (BK / 2) + chunk * 16,
+                weight_codes + static_cast<std::int64_t>(parent) * (K / 2) + k_begin / 2 +
+                    chunk * 16);
         }
         for (int item = tid; item < BM * (BK / 64); item += THREADS) {
             const int row = item / (BK / 64), tile = item % (BK / 64);
             const int parent = row_policy.weight_row(row_begin, row, M);
-            cp_async<4>(scale_shared + row * (BK / 16) + tile * 4,
-                        weight_scales +
-                            nvfp4_scale_byte_offset(parent, k_begin / 16 + tile * 4, K));
+            cp_async_once<4>(scale_shared + row * (BK / 16) + tile * 4,
+                             weight_scales +
+                                 nvfp4_scale_byte_offset(parent, k_begin / 16 + tile * 4, K));
         }
     };
     const auto widen_codes = [&]() {

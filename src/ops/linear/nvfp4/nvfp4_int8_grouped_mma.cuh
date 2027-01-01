@@ -551,7 +551,7 @@ __global__ __launch_bounds__(Threads, Policy::kMinBlocks)
         const std::size_t s_off = static_cast<std::size_t>(tile) * 512;
 #pragma unroll
         for (int p = 0; p < kWeightPasses; ++p) {
-            wp[p].w = *reinterpret_cast<const uint2*>(w_ptr[p] + w_off);
+            wp[p].w = load_once<uint2>(w_ptr[p] + w_off);
             // The four quarter threads of a row each own one of its four G16 scale bytes. The old
             // code made every quarter load the same uint32 and then execute four LUT lookups and a
             // float4 store; this keeps the warp full while turning those four serial operations into

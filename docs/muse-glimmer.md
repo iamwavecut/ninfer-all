@@ -97,6 +97,11 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   block's start those of the attention output and of the MLP's gate and up, then those of the MLP's down and of
   the next block's queries, keys, values and gate. Of an STQ or NVFP4 matrix that the cache does not hold it reads
   the first rows. A card whose L2 cache is under 16 MiB, such as the RTX 3090, reads nothing ahead.
+- **Weights and the L2 cache.** On Ada cards (the RTX 40 series) the NVFP4 products of two or more columns mark the
+  weights they read as the first to leave the L2 cache, which keeps room for keys, values and activations. On an
+  RTX 4090 a token takes 2.4% to 3.0% less time with seven DFlash2 drafts, and 1.9% less for four requests without
+  drafts; one request without drafts stays within 0.1%. Other cards read as before: an RTX 3090 stays within 0.5%,
+  and on an RTX 5090 a token of four requests without drafts takes 4.2% longer (2027-01-01).
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
   ([below](#kv-cache)). Full and sliding layers use the same fixed F16 prompt buffers in stream order.

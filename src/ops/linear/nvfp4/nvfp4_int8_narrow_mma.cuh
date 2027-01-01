@@ -77,13 +77,14 @@ __global__ __launch_bounds__(kThreads) void nvfp4_int8_narrow_kernel(
         const std::int32_t scale_group = ((g_index >> 2) << 9) + scale_group_lo;
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const uint2 packed = *reinterpret_cast<const uint2*>(
+            const uint2 packed = load_once<uint2>(
                 weight_codes + static_cast<std::size_t>(row_begin + r) * row_bytes +
                 static_cast<std::size_t>(g_index) * kGroupBytes);
             g::e2m1_word(packed.x, q[r][0], q[r][1]);
             g::e2m1_word(packed.y, q[r][2], q[r][3]);
 
-            const unsigned raw = weight_scales[scale_row[r] + scale_group];
+            const unsigned raw =
+                load_once<std::uint8_t>(weight_scales + scale_row[r] + scale_group);
             w_scale[r] = g::kNvfp4E4M3ScaleLut[raw];
         }
 
