@@ -272,7 +272,8 @@ private:
 
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
-                                std::string_view forced_tool_name = {}, bool strict_tools = false);
+                                std::string_view forced_tool_name = {},
+                                StrictTools strict_tools          = StrictTools::Declared);
 
 // The declared tool a generated name means. Models trained on namespaced functions write
 // `functions.bash`, `bash.bash` or `bash.exec` for a declared `bash`: a name no tool declares is the

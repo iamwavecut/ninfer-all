@@ -1051,7 +1051,7 @@ void test_call_grammars() {
         // definitions of its name disagree.
         const auto constrained = [&](std::vector<std::string> tools) {
             auto input                 = weather_prompt(std::move(tools));
-            input.options.strict_tools = true;
+            input.options.strict_tools = ninfer::StrictTools::Unset;
             return frontend.make_output_session(frontend.prepare(std::move(input)), {}, {}, {}, {})
                 .grammar_state();
         };

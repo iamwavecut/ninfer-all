@@ -1984,7 +1984,7 @@ int test_constrained_tool_envelope() {
 }
 
 // PromptOptions::strict_tools: a tool that does not say whether it is strict is, where its schema
-// has a grammar; what its schema leaves open stays open.
+// has a grammar, and under All one that says it is not; what its schema leaves open stays open.
 int test_tools_strict_by_default() {
     const auto tool = [](std::string name, std::string_view parameters, std::string_view strict) {
         return R"({"type":"function","function":{"name":")" + name + "\"," + std::string(strict) +
@@ -2002,19 +2002,33 @@ int test_tools_strict_by_default() {
         tool("unique",
              R"({"type":"object","properties":{"a":{"type":"array","items":{"type":"string"},"uniqueItems":true}}})",
              "")};
-    const auto build = [&](bool strict_tools) {
+    const auto build = [&](ninfer::StrictTools strict_tools) {
         return fi::build_tool_call_output_contract(
             std::span<const std::string>(tools.data(), tools.size()), true, {}, strict_tools);
     };
-    int failures = check(!fi::has_strict_tools(*build(false)),
+    int failures = check(!fi::has_strict_tools(*build(ninfer::StrictTools::Declared)),
                          "tools became strict without the option");
-    const auto contract = build(true);
-    std::string strict;
-    for (const auto& declared : contract->tools) {
-        if (declared.strict) { strict += declared.name + ' '; }
-    }
+    const auto strict_names = [](const auto& made) {
+        std::string names;
+        for (const auto& declared : made.tools) {
+            if (declared.strict) { names += declared.name + ' '; }
+        }
+        return names;
+    };
+    const auto contract      = build(ninfer::StrictTools::Unset);
+    const std::string strict = strict_names(*contract);
     failures += check(strict == "notes none " && !fi::declares_strict_tools(*contract),
                       "the option made the wrong tools strict: " + strict);
+    const auto every            = build(ninfer::StrictTools::All);
+    const std::string overruled = strict_names(*every);
+    failures += check(overruled == "notes free none " && !fi::declares_strict_tools(*every),
+                      "All made the wrong tools strict: " + overruled);
+    for (const auto& declared : every->tools) {
+        if (declared.name == "free") {
+            failures += check(declared.schema_json == contract->tools.front().schema_json,
+                              "a tool with strict: false got another schema than one without it");
+        }
+    }
 
     std::vector<std::string> vocab(257);
     for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }

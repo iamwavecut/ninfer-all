@@ -342,7 +342,7 @@ void test_hy4_grammars() {
     lenient.messages.push_back(
         {.role  = ninfer::ChatRole::User,
          .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Weather?"}}});
-    lenient.options.strict_tools = true;
+    lenient.options.strict_tools = ninfer::StrictTools::All;
     lenient.options.tool_jsons.push_back(
         R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})");
     require(frontend.make_output_session(frontend.prepare(std::move(lenient)), {}, {}, {}, {})
