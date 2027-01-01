@@ -637,7 +637,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // reaches every rotation this model makes (sparse attention, its indexer, the MTP block);
     // linear position interpolation is refused.
     const runtime::RopeScalingPlan rope = runtime::resolve_rope_scaling(
-        options, text.max_position_embeddings, runtime::kQwen4ExpRopeScaling);
+        options, text.max_position_embeddings, runtime::kQwen4ExpRopeScaling, text.yarn_factor);
     executor.rope_yarn       = rope.yarn;
     executor.gdn_state_fp16  = options.gdn_state_fp16;
     // A chunk also holds a verification of every speculative row at once.
@@ -2162,9 +2162,10 @@ struct Qwen4ExpCore::Impl {
 
     // The disk tier's directory for this model and execution profile: an image holds the KV in its
     // storage format and the drafter's state (the MTP block's, or the DFlash2 or DSpine ring
-    // lane's) only when it runs. Verify width changes reductions; disabling PLE changes every layer's
-    // recurrent/KV state; a loop adapter (in the artifact identity, an overlay's included) changes
-    // them with its passes and LoopCD-Hidden's weight and reference. Each needs its own store.
+    // lane's) only when it runs. Verify width changes reductions; disabling PLE changes every
+    // layer's recurrent/KV state; a loop adapter (in the artifact identity, an overlay's included)
+    // changes them with its passes and LoopCD-Hidden's weight and reference; YaRN rotates the keys
+    // by its factor. Each needs its own store.
     [[nodiscard]] std::string profile_name(const EngineOptions& options) const {
         std::string id;
         for (const std::byte b : instance.model->info().artifact_id) {
@@ -2183,6 +2184,10 @@ struct Qwen4ExpCore::Impl {
                (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
                "-kv" + std::to_string(static_cast<int>(options.kv_cache)) +
                (options.gdn_state_fp16 ? "-gdn16" : "") +
+               (instance.executor->options().rope_yarn.active()
+                    ? "-yarn" + std::to_string(std::bit_cast<std::uint32_t>(
+                                    instance.executor->options().rope_yarn.factor))
+                    : std::string()) +
                (options.qsa_indexer_dtype == QsaIndexerDtype::Fp32
                     ? std::string()
                     : std::string("-indexer-") +

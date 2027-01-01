@@ -137,7 +137,7 @@ an empty cell, or of another variant, uses startup measurements and the compiled
 | ⬜ | RTX 4080 Laptop GPU | 12 GB | GeForce laptop | ✓ | |
 | ✅ | RTX 6000 Ada | 48 GB | Workstation | ✓ | Inkling 2 Mini |
 | ⬜ | RTX 5880 Ada | 48 GB | Workstation | ✓ | |
-| ⬜ | RTX 5000 Ada | 32 GB | Workstation | ✓ | |
+| ✅ | RTX 5000 Ada | 32 GB | Workstation | ✓ | [Agnes-3.1-Pro](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#agnes-31-pro) (experts in host memory) |
 | ⬜ | RTX 4500 Ada | 24 GB | Workstation | ✓ | |
 | ✅ | RTX 4000 Ada | 20 GB | Workstation | ✓ | Inkling 2 Mini |
 | ⬜ | RTX 4000 SFF Ada | 20 GB | Workstation | | |
