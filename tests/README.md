@@ -360,8 +360,8 @@ The server is terminated on success or failure. An occupied test port causes the
 pause policy with mock executors: option-off callback construction, the `kLendTokens` and
 `kept_tokens()` thresholds, the 2,048-token between-step cap, `can_map()` headroom and `decode_owed`
 accounting, partial `share_paused` accounting, nested decode and prefill exception ownership,
-pause-time admission/`prepare_images()` ordering, and the `NextPromptCall`/`WholeUnits` prompt call
-shapes.
+pause-time admission/`prepare_images()` ordering, and the `WholeUnits`, `NextPromptCall`,
+`CarriesImages`, `StateAt` and `ThreeArg` prompt call shapes.
 
 `tests/test_interleave_live.py` starts its own loopback servers and checks
 `--interleave-prompts` on a model whose executor pauses between prompt layers (Mistral 5, Flint,
