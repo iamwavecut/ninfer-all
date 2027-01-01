@@ -97,3 +97,9 @@ Structural tags (`cpp/structural_tag.cc`): when all alternatives start with a li
 the parser moves their common UTF-8 prefix before the choice. While a request generates free text,
 the matcher can try the shared opener once per byte. Each alternative keeps its own argument grammar.
 `tests/text/test_structured_output.cpp` checks name prefixes, UTF-8 boundaries and speculative masks.
+
+Eviction (`cpp/support/container.h`, upstream [#1003](https://github.com/mlc-ai/xgrammar/pull/1003)):
+`List::Erase` destroys the erased value instead of keeping it until its slot is used again. The cache
+of token masks evicts through it, so a server that met many distinct schemas kept every evicted mask:
+with a 64 MiB cache, 400 schemas of six patterned strings left 241 MiB in use and growing, now
+95 MiB. Regression: tests/text/test_structured_output.cpp.

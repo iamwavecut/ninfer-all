@@ -1,5 +1,6 @@
 #include "ninfer/request.h"
 #include "text/structured_output.h"
+#include "../../third_party/xgrammar/cpp/support/container.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <iostream>
@@ -378,8 +379,22 @@ void test_deep_schemas(StructuredCompiler& compiler) {
     require(failure.empty(), failure.c_str());
 }
 
+// XGrammar's cache of token masks evicts through List::Erase: an erased value is gone at once, not
+// when its slot is taken again, or the masks of many distinct grammars pile up past the cache's size.
+void test_evicted_values() {
+    xgrammar::List<std::shared_ptr<int>> list;
+    const auto value = std::make_shared<int>(1);
+    (void)list.PushBack(value);
+    (void)list.PushBack(value);
+    (void)list.Erase(list.begin());
+    require(value.use_count() == 2, "an evicted value stayed in its list");
+    (void)list.PushBack(value);
+    require(value.use_count() == 3, "a reused slot lost its value");
+}
+
 int main() {
     try {
+        test_evicted_values();
         std::vector<std::string> vocab(257);
         for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
         StructuredCompiler compiler(vocab, {256});
