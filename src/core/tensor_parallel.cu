@@ -3,6 +3,8 @@
 #include "core/device_buffer.h"
 #include "core/device_poll.cuh"
 #include "core/device_wait.h"
+#include "core/host_memory.h"
+#include "core/mapped_host_copy.h"
 
 #include <algorithm>
 #include <cstring>
@@ -1182,7 +1184,10 @@ std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context) {
         DeviceBinding bind(context.rank(rank).device);
         std::size_t free = 0, total = 0;
         check(cudaMemGetInfo(&free, &total), "free device memory");
-        out[rank] = free / sharing;
+        const auto local = serialized_copy_queue()
+                               ? local_video_memory_bytes(context.rank(rank).props.luid)
+                               : std::nullopt;
+        out[rank]        = budgeted_free_bytes(free, local) / sharing;
     }
     return out;
 }

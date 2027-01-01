@@ -632,6 +632,28 @@ std::string render_memory_plan_buffers(const MemorySummary& memory) {
            product::format_pretty_bytes(memory.kv_payload_bytes);
 }
 
+std::string render_drafts_and_vision(const ninfer::EngineOptions& engine) {
+    const ninfer::SpeculativeOptions& drafts = engine.speculative;
+    std::string line                         = "speculation | ";
+    line += product::speculative_backend_name(drafts.backend);
+    if (drafts.ngram_draft_tokens != 0) { line += " + context lookup"; }
+    if (engine.enable_vision) {
+        switch (engine.vision_residency) {
+        case ninfer::VisionResidency::Auto:
+        case ninfer::VisionResidency::Resident:
+            line += " | Vision on the GPU";
+            break;
+        case ninfer::VisionResidency::Overlay:
+            line += " | Vision in pinned host memory";
+            break;
+        case ninfer::VisionResidency::Cpu:
+            line += " | Vision on the CPU";
+            break;
+        }
+    }
+    return line;
+}
+
 void OperationalLog::memory_plan(const GenerationService& service, double seconds) const {
     const ninfer::MemorySummary memory = service.memory_summary();
     const ninfer::LoadSummary load     = service.load_summary();
@@ -670,6 +692,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     for (const ninfer::DeviceMemorySummary& stage : memory.devices) {
         logger_->info("{}", device_memory_line(stage));
     }
+    logger_->info("{}", render_drafts_and_vision(engine));
     if (engine.embedding_residency == ninfer::EmbeddingResidency::Host) {
         logger_->info("embedding | pinned host memory, read in place");
     }
