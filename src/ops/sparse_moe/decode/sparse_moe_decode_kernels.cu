@@ -1098,29 +1098,32 @@ void launch_d4_dependent(const SparseMoeWeights& weights, Tensor& destination,
     }
 }
 
-// Whether the current device's L2 is too small to hold a call's experts from one token to the next.
+// Whether the current device is an Ampere or later card whose L2 is too small to hold a call's
+// experts from one token to the next.
 bool small_l2_device() {
     constexpr int kMaxDevices = 64;
-    static std::array<int, kMaxDevices> l2_bytes{};
+    static std::array<bool, kMaxDevices> small{};
     static std::array<std::once_flag, kMaxDevices> once;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
         return false;
     }
     std::call_once(once[static_cast<std::size_t>(device)], [&] {
-        int bytes = 0;
-        if (cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device) == cudaSuccess) {
-            l2_bytes[static_cast<std::size_t>(device)] = bytes;
-        }
+        int bytes = 0, major = 0;
+        small[static_cast<std::size_t>(device)] =
+            cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                cudaSuccess &&
+            major >= 8 && bytes > 0 && bytes <= 16 * 1024 * 1024;
     });
-    const int bytes = l2_bytes[static_cast<std::size_t>(device)];
-    return bytes > 0 && bytes <= 16 * 1024 * 1024;
+    return small[static_cast<std::size_t>(device)];
 }
 
 // Launches D3 or D4 with its blocks in the faster order. By tokens, a Q4, Q5, Q6 or Q8 call of 2 to
-// 46 tokens took up to 38% less time on an RTX 3090 (6 MiB of L2), and 1% more at worst. With 72 and
-// 96 MiB (RTX 4090 and 5090) calls of up to 8 tokens were mostly slower that way, as were NVFP4 rows
-// and experts of half the width on every card, so those keep the order by rows.
+// 48 tokens took up to 42% less time on an RTX 3090 and 41% less on an RTX 3060 (6 and 3 MiB of L2).
+// With 72 and 96 MiB (RTX 4090 and 5090) calls of up to 8 tokens were mostly slower that way, as were
+// calls of 4 to 12 tokens on an RTX 2080 Ti, and NVFP4 rows and experts of half the width on every
+// card, so those keep the order by rows. Volta and Pascal keep it too: they were not measured.
 template <class Codec, int Intermediate, class Launch>
 void with_block_order(Launch&& launch) {
     if constexpr (!kNvfp4Codec<Codec> && Intermediate == kIntermediate) {
