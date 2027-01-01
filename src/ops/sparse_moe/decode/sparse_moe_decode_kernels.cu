@@ -1098,36 +1098,43 @@ void launch_d4_dependent(const SparseMoeWeights& weights, Tensor& destination,
     }
 }
 
-// Whether the current device is an Ampere or later card whose L2 is too small to hold a call's
-// experts from one token to the next.
-bool small_l2_device() {
+// The current device's compute capability major if its L2 is too small to hold a call's experts
+// from one token to the next, and zero otherwise.
+int small_l2_major() {
     constexpr int kMaxDevices = 64;
-    static std::array<bool, kMaxDevices> small{};
+    static std::array<int, kMaxDevices> majors{};
     static std::array<std::once_flag, kMaxDevices> once;
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
-        return false;
-    }
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) { return 0; }
     std::call_once(once[static_cast<std::size_t>(device)], [&] {
         int bytes = 0, major = 0;
-        small[static_cast<std::size_t>(device)] =
-            cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device) == cudaSuccess &&
+        if (cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
                 cudaSuccess &&
-            major >= 8 && bytes > 0 && bytes <= 16 * 1024 * 1024;
+            bytes > 0 && bytes <= 16 * 1024 * 1024) {
+            majors[static_cast<std::size_t>(device)] = major;
+        }
     });
-    return small[static_cast<std::size_t>(device)];
+    return majors[static_cast<std::size_t>(device)];
 }
 
-// Launches D3 or D4 with its blocks in the faster order. By tokens, a Q4, Q5, Q6 or Q8 call of 2 to
-// 48 tokens took up to 42% less time on an RTX 3090 and 41% less on an RTX 3060 (6 and 3 MiB of L2).
-// With 72 and 96 MiB (RTX 4090 and 5090) calls of up to 8 tokens were mostly slower that way, as were
-// calls of 4 to 12 tokens on an RTX 2080 Ti, and NVFP4 rows and experts of half the width on every
-// card, so those keep the order by rows. Volta and Pascal keep it too: they were not measured.
-template <class Codec, int Intermediate, class Launch>
+// Launches D3, or D4 with `DownRows` rows a block, with the blocks in the faster order, by rows or
+// by tokens. Both orders of each kernel in one build, calls of 2 to 44 tokens:
+//   - D3 by tokens took 7% to 31% off a call on an RTX 3060 and an RTX 3090, 8% to 33% on an
+//     RTX 2080 Ti and 3% to 28% on a Tesla V100. On a Tesla P40 it took 10% to 40% off Q8 and
+//     added 1% to 2% to Q4.
+//   - D4 by tokens took up to 12% off on the RTX 3060 and 3090 (at worst 2.5% more, Q5 on the
+//     3090). On the older cards it took up to 16% off Q6 and Q8 in blocks of four rows, and added
+//     up to 16% in smaller blocks and up to 10% to Q5.
+// With 72 and 96 MiB of L2 (RTX 4090 and 5090) calls of up to 8 tokens were mostly slower by
+// tokens, as were NVFP4 rows and experts of half the width on every card.
+template <class Codec, int Intermediate, int DownRows, class Launch>
 void with_block_order(Launch&& launch) {
     if constexpr (!kNvfp4Codec<Codec> && Intermediate == kIntermediate) {
-        if (small_l2_device()) { return launch(std::true_type{}); }
+        constexpr int kFirstMajor =
+            DownRows == 0 ? (std::is_same_v<Codec, Q8Codec> ? 6 : 7)
+                          : (DownRows == 4 && !std::is_same_v<Codec, Q5Codec> ? 6 : 8);
+        if (small_l2_major() >= kFirstMajor) { return launch(std::true_type{}); }
     }
     launch(std::false_type{});
 }
@@ -1147,7 +1154,7 @@ void launch_d3_small_t_paths(const Tensor& x, const SparseMoeWeights& weights, c
     const Nvfp4RowDivisors shared_divisors = row_divisors(weights.shared_gate_up);
     with_intermediate(share, [&](auto width) {
         constexpr int intermediate = decltype(width)::value;
-        with_block_order<Codec, intermediate>([&](auto by_token) {
+        with_block_order<Codec, intermediate, 0>([&](auto by_token) {
             constexpr bool token_major = decltype(by_token)::value;
             if constexpr (Adaptive) {
                 sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, true, intermediate,
@@ -1209,7 +1216,7 @@ void launch_d4_small_t_rows(const SparseMoeWeights& weights, Tensor& destination
                             const int* adaptive_route_jobs, const SparseMoeShareArgs& share) {
     with_intermediate(share, [&](auto width) {
         constexpr int intermediate = decltype(width)::value;
-        with_block_order<Codec, intermediate>([&](auto by_token) {
+        with_block_order<Codec, intermediate, Rows>([&](auto by_token) {
             constexpr bool token_major = decltype(by_token)::value;
             const dim3 grid            = Adaptive      ? dim3(kAdaptiveD4Blocks)
                                          : token_major ? dim3(tokens, kHidden / Rows)
