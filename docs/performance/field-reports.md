@@ -41,6 +41,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX PRO 6000 Blackwell Workstation Edition, 96 GB | Windows 11, WSL2 | Mistral 5 Nano Uncensored MXFP4 | per-slot and paired CUDA graphs, two concurrent requests and a million-token prompt | [Mistral 5 Nano on RTX PRO 6000](#mistral-5-nano-on-rtx-pro-6000) |
 | RTX 3090, 24 GB | not given | DeepSeek-V4.1-Flash 1214 Q2_K-Fast | host experts and DSpark: no loop adapter, 0xMagnus's, early exit, Jason Titus's | [RTX 3090: DeepSeek-V4.1 loop adapters](#rtx-3090-deepseek-v41-loop-adapters) |
 | GTX 1080, 8 GB | Linux | Neutrino-2 | code, tool calls and an image at 130 W with DSpark | [GTX 1080](#neutrino-2-on-a-gtx-1080) |
+| P102-100 | Ubuntu 24.04 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS Uncensored | decode on a Xeon E5-2680 v2 host | [P102-100](#p102-100-qwen4-35b-a3b) |
 | RTX 3090, 24 GB, two | not given | Mistral 5 Flash 422B-A24B | IQ3_XXS with host experts and MXFP4 with disk experts | [Two RTX 3090 cards](#mistral-5-flash-on-two-rtx-3090-cards) |
 | RTX 4090, 24 GB | Windows 11 | Mistral 5 Nano OrbitQuant STQ 3-bit | 1,598 messages with and without images, a 32-item suite and retrieval at 480K | [RTX 4090 with DDR4](#mistral-5-nano-on-an-rtx-4090-with-ddr4) |
 
@@ -1331,6 +1332,17 @@ The requests used low reasoning effort, temperature zero and seed 42.
 
 The code passed the unit tests. The tool call matched the expected JSON.
 The model read the code and all three bar values correctly.
+
+## P102-100: Qwen4-35B-A3B
+
+[iamicebomb](https://github.com/iamwavecut/ninfer-all/issues/1798#issuecomment-8268655206) ran
+`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-ninfer-v3.ninfer` on a P102-100 mining card (`sm_61`)
+under Ubuntu 24.04 with a Xeon E5-2680 v2 and measured 30 tok/s in decode.
+
+Calibration had first ended with `GPU throughput or power limit changed`. The reporter then
+[rebuilt the engine and warms the GPU](https://github.com/iamwavecut/ninfer-all/issues/1798#issuecomment-8268600126)
+with 300 copies of 64 MiB before a run.
+The report gives no card memory, expert placement, drafts or prompt length.
 
 ## Mistral 5 Flash on two RTX 3090 cards
 
