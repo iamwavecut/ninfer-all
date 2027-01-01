@@ -39,7 +39,10 @@ std::size_t loan_lack(std::size_t bytes, std::size_t reserve) {
     return std::max(lack, bytes - std::min(held, bytes));
 }
 
-bool loan_fits(std::size_t bytes, std::size_t reserve) { return loan_room() >= bytes + reserve; }
+bool loan_fits(std::size_t bytes, std::size_t reserve) {
+    const std::size_t room = loan_room();
+    return room >= reserve && room - reserve >= bytes;
+}
 
 void make_loan_room(ExpertDelivery& delivery, std::size_t bytes, std::size_t reserve) {
     std::size_t lack = loan_lack(bytes, reserve);
@@ -82,6 +85,22 @@ void return_span(ExpertDelivery& delivery, GrowableRegion& borrowed, cudaStream_
     const vmm::GranuleExchange exchange(borrowed.device());
     borrowed = GrowableRegion();
     delivery.grow_cache();
+}
+
+LayerPace::~LayerPace() {
+    for (cudaEvent_t event : events_) {
+        if (event != nullptr) { (void)cudaEventDestroy(event); }
+    }
+}
+
+void LayerPace::passed(cudaStream_t stream) {
+    const cudaEvent_t before = events_[last_];
+    last_ ^= 1;
+    if (events_[last_] == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&events_[last_], cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(events_[last_], stream));
+    if (before != nullptr) { CUDA_CHECK(wait_for_event(before)); }
 }
 
 SpanGuard::~SpanGuard() {

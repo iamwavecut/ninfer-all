@@ -98,6 +98,7 @@
   "host-kv-mib": ["Кэш KV в ОЗУ, МиБ", "KV cache in RAM (MiB)", "KV-Cache im RAM (MiB)", "Caché KV en RAM (MiB)", "Cache KV en RAM (Mio)", "Cache KV na RAM (MiB)", "内存 KV 缓存 (MiB)", "RAM 上の KV キャッシュ (MiB)"],
   "host-state-slots": ["Слоты состояний в ОЗУ", "RAM state slots", "Zustandsplätze im RAM", "Ranuras de estado en RAM", "Emplacements d’état en RAM", "Espaços de estado na RAM", "内存状态槽位", "RAM の状態スロット数"],
   "int4-w4a8": ["INT4 с активациями INT8", "INT4 with INT8 activations", "INT4 mit INT8-Aktivierungen", "INT4 con activaciones INT8", "INT4 avec activations INT8", "INT4 com ativações INT8", "INT4 配合 INT8 激活", "INT4 と INT8 活性値"],
+  "interleave-prompts": ["Ответы во время чтения запроса", "Interleave prompts", "Eingaben verschränken", "Intercalar entradas", "Entrelacer les entrées", "Intercalar entradas", "交错处理输入", "入力のインターリーブ"],
   "invariant-attention": ["Стабильный порядок внимания", "Invariant attention", "Invariante Attention", "Atención invariante", "Attention invariante", "Atenção invariante", "不变注意力", "Attention の計算順を固定"],
   "iq1m-experts": ["Вычисления экспертов IQ1_M", "IQ1_M expert execution", "IQ1_M-Experten ausführen", "Ejecución de expertos IQ1_M", "Calcul des experts IQ1_M", "Execução de especialistas IQ1_M", "IQ1_M 专家计算", "IQ1_M エキスパートの実行"],
   "kv-capacity": "Ёмкость KV-кэша",

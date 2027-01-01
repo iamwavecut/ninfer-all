@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -80,6 +81,9 @@ struct ExecutorOptions {
     qwen4_exp::NgramReadOptions engram_read;
     // The most prompt positions of an image (0: the vision tower is not used).
     std::uint32_t image_cells = 0;
+    // --interleave-prompts: keep the paused prompt's residual streams and Engram rows outside the
+    // shared workspace buffers, and disable prompt spans so a step stays in one chunk.
+    bool interleave_prompts = false;
 };
 
 // Rows of a prompt call whose embeddings come from an image: the call's rows from `row` on (BF16
@@ -164,9 +168,23 @@ public:
 
     // `images` (in row order, apart) replace their rows' embeddings. Every row runs through every
     // block, so `state_at`, the next position whose state is kept, changes nothing here.
+    //
+    // `between`, when non-null, is called after each block of a plain-text prompt step (except the
+    // last) with the share of the step's blocks that block completes. It may run other sequences'
+    // work, of kept_tokens() tokens a call at most; not `sequence`'s. The prompt's residual streams
+    // and Engram rows survive that work, and the step continues after the callback.
+    using Between = std::function<void(double share)>;
+    // The fewest tokens of a prompt step that pauses between its blocks.
+    static constexpr std::uint32_t kLendTokens = 512;
+    // The prompt tokens whose state stays reserved while the sequences decode.
+    [[nodiscard]] std::uint32_t kept_tokens() const;
+    // Hy4-Flash keeps its KV caches in fixed buffers (no growing caches), so no KV bytes need
+    // mapping at pause boundaries.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const;
+    [[nodiscard]] bool can_map(std::size_t bytes) const;
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
-                 std::uint32_t state_at = 0);
+                 std::uint32_t state_at = 0, const Between* between = nullptr);
 
     // Whether encode_image() can run (ExecutorOptions::image_cells).
     [[nodiscard]] bool vision() const noexcept;

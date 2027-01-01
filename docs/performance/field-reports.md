@@ -35,6 +35,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
 | Tesla V100-SXM2, 16 GB | Windows 11, WDDM | Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS | one 169-token request with and without DFlash2, F16 KV, a 16,384-token window | [Tesla V100: Muse Glimmer](#tesla-v100-muse-glimmer-under-windows) |
 | RTX 3090, 24 GB, two; RTX 3060, 12 GB, one and two | Linux | Qwen4-35B-A3B, Mistral 5 Nano, Edge0-120B, Muse Glimmer, DeepSeek-V4.1-Flash, Hy4.1-flash | prompts to 48K tokens with experts in host memory or on two cards, against Strata and llama.cpp | [Two home servers](#two-home-servers-with-rtx-3090-and-rtx-3060) |
+| RTX 3080, 20 GB | Windows | Muse Glimmer 1.5 30B STQ4 | a `sk4v4` page pool shared by four slots, prompts to 260,008 tokens | [RTX 3080 20 GB](#rtx-3080-20-gb-muse-glimmer-with-a-shared-sealed-kv-pool) |
 | RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
 | RTX 2080 Ti, 22 GB (modified) | not given | Mistral 5 Nano Preview MXFP4 | experts in host memory, MTP 2: a projection patch and a shortened draft head | [RTX 2080 Ti: Mistral 5 Nano](#rtx-2080-ti-mistral-5-nano) |
 | RTX 5090, 32 GB | Linux | Mistral 5 Nano Preview MXFP4 | experts in host memory, four 262,144-token sequences: prompts to 128K with and without MTP 2, concurrent sessions, a coding eval | [RTX 5090: Mistral 5 Nano](#rtx-5090-mistral-5-nano-with-host-experts) |
@@ -1417,6 +1418,28 @@ the same 32 items passed again with a 262K window and FP8 KV. The suite generate
 differed, so these rates do not measure decode speed on a fixed workload.
 The reporter also stopped the server through `llama-swap`. Its `cmdStop` sent an authenticated
 `POST /shutdown`. The server returned HTTP 202, wrote `prefix.bin` and exited in 5.34 s.
+
+## RTX 3080 20 GB: Muse Glimmer with a shared sealed KV pool
+
+[Yinghai75](https://github.com/iamwavecut/ninfer-all/issues/1700#issuecomment-8278056791) ran Muse
+Glimmer 1.5 30B STQ4 under Windows on an RTX 3080 with 20 GiB, 1 January 2027. NInfer-all
+[2027-01-01.2](https://github.com/iamwavecut/ninfer-all/releases/tag/2027-01-01.2) ran with full
+Vision, DFlash2 with seven drafts and four slots. The slots share a `sk4v4` pool of 576K tokens
+(2,288 MiB in 1,144 pages), with at most 256K a request. The comparison is the reporter's earlier
+build with a shared `rk4v4-e8` pool.
+
+| Decode | `rk4v4-e8` pool, earlier build (tok/s) | `sk4v4` pool, 2027-01-01.2 (tok/s) |
+|---|---:|---:|
+| After a cold 64K prompt | 60.19 | 103.73 |
+| After a cold prompt of 260,008 tokens | 28.36 | 80.07 |
+| Four requests together | 266.12 | 308.06 |
+| Four long conversations, continued | 113.05 | 243.30 |
+| Short cached requests, four slots | 117.02 | 112.47 |
+
+The 260,008-token prompt ran at 1,174 tok/s with one build and 1,140 tok/s with the other; the report
+does not say which is which. Its continuation reused 259,999 tokens and decoded at 119.10 tok/s. The
+four long conversations split their contexts differently in the two runs, and their output lengths and
+accepted drafts differ. The builds differ in more than the KV format.
 
 ## Send a report
 

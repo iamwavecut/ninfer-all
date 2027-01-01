@@ -208,6 +208,17 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "an invalid --prefill-stall-budget-ms was accepted");
     }
+    // Prompt interleaving: off by default, on with --interleave-prompts, off again with --no-.
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).interleave_prompts &&
+                          parse({"ninfer-serve", "model.ninfer", "--interleave-prompts"})
+                                  .interleave_prompts &&
+                          !parse({"ninfer-serve", "model.ninfer", "--interleave-prompts",
+                                  "--no-interleave-prompts"})
+                               .interleave_prompts &&
+                          make_engine_options(
+                              parse({"ninfer-serve", "model.ninfer", "--interleave-prompts"}))
+                              .interleave_prompts,
+                      "--interleave-prompts did not set or clear");
     // The peer-prefill span cap: off by default, at most the eight chunks of a span.
     failures += check(parse({"ninfer-serve", "model.ninfer"}).peer_prefill_span_chunks == 0 &&
                           parse({"ninfer-serve", "model.ninfer", "--peer-prefill-span-chunks", "2"})
@@ -1934,6 +1945,7 @@ int main() {
                                         "--host-cache-sharing",
                                         "--host-kv-mib",
                                         "--host-state-slots",
+                                        "--interleave-prompts",
                                         "--kv-capacity",
                                         "--kv-dtype",
                                         "--kv-headroom-mib",

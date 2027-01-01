@@ -13,6 +13,10 @@ ninfer_add_test(ninfer_context_cost_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../t
 ninfer_add_test(ninfer_prefill_pacing_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prefill_pacing.cpp"
   LIBRARIES ninfer_runtime_support)
 
+ninfer_add_test(ninfer_sequence_interleave_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_sequence_interleave.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_checkpoint_recovery_impact_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../host/test_checkpoint_recovery_impact.cpp")
 

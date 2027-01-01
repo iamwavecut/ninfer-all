@@ -59,6 +59,14 @@ prompt's chunks block by block instead:
   access (2026-11-04, IQ1_M with host experts, one run each): a 9,672-token prompt prefilled at
   670.9 tok/s against 451.4 chunk by chunk (one RTX 3090 with spans: 576.5), with the same
   tokens; decode did not change (30.3 tok/s after that prompt, 41.4-41.7 on a short one).
+- **Other requests meanwhile.** With `--interleave-prompts` (off by default) a span, or a single
+  chunk of 512 tokens or more, pauses after each of its blocks, and the other requests run there
+  ([execution
+  behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+  A paused chunk borrows its rows' memory as a span does, and its tokens, Engram rows and drafter
+  taps have device buffers of their own beside those of the other requests. One the cache cannot
+  lend memory to runs without pausing. The DSpine drafter, `--tensor-parallel`, `--kv-page-budget`
+  and a fixed `--expert-cache-mib` are refused with it.
 
 ## The prefill tail
 

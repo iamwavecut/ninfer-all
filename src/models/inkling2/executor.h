@@ -47,6 +47,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -152,6 +153,10 @@ struct ExecutorOptions {
     ExpertDiskReads expert_disk{};
     // --expert-map (ExpertDeliveryOptions::map).
     std::filesystem::path expert_map;
+    // --interleave-prompts: keep a prompt call's rows outside the shared workspace so nested work
+    // between its visits cannot overwrite them, and disable prompt spans so a step stays in one
+    // chunk.
+    bool interleave_prompts = false;
 };
 
 struct ExecutorMemory {
@@ -278,9 +283,25 @@ public:
     // image rows in place of their tokens' embeddings. A call of more than prefill_chunk tokens (a
     // span) carries no images, its logit rows lie in its last chunk, and each of its chunks
     // computes the bits it would alone.
+    //
+    // `between`, when non-null, is called after each main visit of a plain-text prompt step
+    // (except its last) with the share of the step's visits that visit completes. It may run other
+    // sequences' work, of kept_tokens() tokens a call at most; not `sequence`'s. The prompt's rows
+    // and masks survive that work, and the step continues after the callback.
+    using Between = std::function<void(double share)>;
+    // The fewest tokens of a prompt step that pauses between its visits.
+    static constexpr std::uint32_t kLendTokens = 512;
+    // The prompt tokens whose state stays reserved while the sequences decode.
+    [[nodiscard]] std::uint32_t kept_tokens() const;
+    // The KV bytes sequence `sequence` needs mapped to back its attention caches to position `end`,
+    // without mapping anything: 0 when they already are, or when the caches do not grow.
+    [[nodiscard]] std::size_t back_bytes(std::uint32_t sequence, std::uint32_t end) const;
+    // Whether the device has room now for `bytes` of attention caches, keeping the launch reserve
+    // free.
+    [[nodiscard]] bool can_map(std::size_t bytes) const;
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
-                 std::uint32_t state_at = 0);
+                 std::uint32_t state_at = 0, const Between* between = nullptr);
     // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
     // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
     // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its

@@ -434,6 +434,15 @@ struct Core : Products {
     bool borrows                               = false;
     float* span_rows                           = nullptr;
     B* prompt_scratch                          = nullptr;
+    // A paused call's tokens, uploaded once more before its head: the work between its layers
+    // overwrote them.
+    const Tokens* restore_tokens = nullptr;
+    // Between the layers of a prompt call (Executor::Between): `lends` while a call that is to be
+    // interrupted runs, which then borrows its memory whatever its width; `pause` what run()
+    // leaves to call after a layer, at the pace of the device.
+    const Executor::Between* lends = nullptr;
+    const std::function<void(double)>* pause = nullptr;
+    LayerPace pace;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
     DeviceBuffer verification_trail;
@@ -884,7 +893,8 @@ struct Core : Products {
         // Two cards exchange a prompt a chunk at a time (run_overlapped()), so their spans borrow
         // nothing from the expert cache.
         span_tokens = pipeline ? n : plan_span();
-        borrows     = !pipeline && growing && (span_tokens > n || kept_tokens < n);
+        borrows     = !pipeline && growing &&
+                  (span_tokens > n || kept_tokens < n || options.interleave_prompts);
         if (pipeline) { reserve(stage_input, span_tokens * span_row); }
         if (model.coded) {
             const std::int64_t band =
@@ -930,9 +940,12 @@ struct Core : Products {
             // One transfer bank stays whatever the rows need (ExpertDelivery::make_room).
             const std::uint64_t bank = transfer_slot() * held;
             const auto borrowing     = [&](std::uint32_t tokens) -> std::uint64_t {
-                return borrowed_bytes(tokens) + 2 * bank;
+                return borrowed_bytes(tokens, options.interleave_prompts) + 2 * bank;
             };
-            const std::uint64_t lent = growing && kept_tokens < n ? borrowing(std::uint32_t(n)) : 0;
+            const std::uint64_t lent =
+                growing && (kept_tokens < n || options.interleave_prompts)
+                    ? borrowing(std::uint32_t(n))
+                    : 0;
             // Contexts that share their room leave that of a two-chunk span where one fits whole.
             const std::uint64_t context = context_bytes(options.max_context);
             const std::uint64_t pair =
@@ -1236,6 +1249,27 @@ struct Core : Products {
         count_backed();
     }
 
+    // The KV granules back(s, end) would map, counted without mapping anything.
+    std::size_t back_bytes(std::uint32_t slot, std::uint32_t end) const {
+        const Sequence& s = sequences.at(slot);
+        if (pages || !growing) { return 0; }
+        if (end > options.max_context) { return SIZE_MAX; }
+        const auto positions =
+            std::min<std::uint32_t>(options.max_context, (end + 255) / 256 * 256);
+        if (positions <= s.kv.backed) { return 0; }
+        std::size_t need = 0;
+        for (int i = 0; i < model.attention; ++i) {
+            layer_rows(i, positions, [&](std::size_t at, std::size_t bytes) {
+                need += s.kv.region.unmapped_bytes(at, bytes);
+            });
+        }
+        return need;
+    }
+
+    // Whether the device has room now for `bytes` of attention caches beside any memory a call
+    // may hold borrowed, keeping the launch reserve free.
+    bool can_map(std::size_t bytes) const { return loan_fits(bytes, launch_reserve()); }
+
     // A reset sequence's rows go back to the device, and the expert cache takes what is free beyond
     // its headroom.
     void release(Sequence& s) {
@@ -1441,7 +1475,8 @@ struct Core : Products {
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         // A wide chunk borrows its workspace with its rows (borrowed_bytes()).
         const std::uint64_t borrowed =
-            growing ? borrowed_bytes(chunk) + kKvHeadroom : chunk * std::uint64_t(span_row);
+            growing ? borrowed_bytes(chunk, options.interleave_prompts) + kKvHeadroom
+                    : chunk * std::uint64_t(span_row);
         const std::uint64_t fixed = launch_reserve() + borrowed + 2 * transfer_slot() * held +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
@@ -1467,9 +1502,10 @@ struct Core : Products {
 
     // What a prompt call of `n` tokens borrows: its residual rows and, for a chunk wider than
     // kept_tokens, the chunk's workspace after them.
-    std::size_t borrowed_bytes(std::uint32_t n) const {
+    std::size_t borrowed_bytes(std::uint32_t n, bool with_scratch = false) const {
         const std::uint32_t chunk = std::min(n, options.prefill_chunk);
-        return std::size_t(n) * span_row + (chunk > kept_tokens ? scratch_bytes(chunk) : 0);
+        return std::size_t(n) * span_row +
+               (chunk > kept_tokens || lends || with_scratch ? scratch_bytes(chunk) : 0);
     }
 
     // A prompt call's borrowed memory, the first device's and every other device's, given back
@@ -1480,8 +1516,10 @@ struct Core : Products {
         Core& core;
         GrowableRegion& borrowed;
         ~Loan() {
+            core.pause          = nullptr;
             core.span_rows      = nullptr;
             core.prompt_scratch = nullptr;
+            core.restore_tokens = nullptr;
             try {
                 core.give_back(borrowed);
             } catch (...) {} // a failed wait, under the error that ends the call
@@ -2352,6 +2390,10 @@ struct Core : Products {
         }
     }
 
+    void drain_replay() {
+        if (replay_needs_driver) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+    }
+
     // A replay can wait for the service to submit copies. A first kernel launch in the next
     // piece can wait for that replay while loading a module and block the service's CUDA calls.
     // Prompt bookkeeping and branch restores can also submit work. The last call of a decode
@@ -2359,7 +2401,7 @@ struct Core : Products {
     void replay(DecodeGraphExecutable& graph, bool more_work) {
         settle_experts();
         graph.launch(stream);
-        if (more_work && replay_needs_driver) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+        if (more_work) { drain_replay(); }
     }
 
     // kernels::expert_products of the experts that device rank r holds, or their STQ rows'.
@@ -2876,7 +2918,8 @@ struct Core : Products {
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
     bool run(Parts parts, int n, int limit, int rows, int first, const float* input = nullptr,
-             bool embed = true, bool head = true, bool layers = true, bool image_ready = false) {
+             bool embed = true, bool head = true, bool layers = true, bool image_ready = false,
+             double share_scale = 1.0) {
         const int chunk = std::min(n, int(options.prefill_chunk));
         const float* selected =
             input ? input : (span_rows ? span_rows : static_cast<float*>(streams.p));
@@ -2974,6 +3017,11 @@ struct Core : Products {
         keeps_decoded  = model.coded && n > chunk;
         integer_layers = options.fast_prefill && prompting && q8_weights.p;
         fast_experts   = options.fast_prefill && prompting;
+        // The rows, the workspace and a carried write are borrowed memory no other call touches.
+        const bool pauses  = pause && span_rows && prompt_scratch && !image;
+        const std::size_t layers_run = stage_end - stage_begin;
+        const double share = layers_run > 1 ? share_scale / double(layers_run - 1) : 0.0;
+        std::size_t passed = 0;
         if (layers) {
             for (std::size_t layer_index = stage_begin; layer_index < stage_end; ++layer_index) {
                 const Layer& l = model.layers[layer_index];
@@ -2986,11 +3034,25 @@ struct Core : Products {
                     layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
                           limit - n + row + m);
                 }
+                if (pauses && ++passed < layers_run) {
+                    pace.passed(stream);
+                    (*pause)(passed == layers_run - 1
+                                 ? share_scale - share * double(passed - 1)
+                                 : share);
+                }
             }
         }
         keeps_decoded  = false;
         integer_layers = false;
         fast_experts   = false;
+        if (pauses && restore_tokens) {
+            if (model.mtp) {
+                CUDA_CHECK(cudaMemcpyAsync(tokens.p, restore_tokens->data(),
+                                           restore_tokens->size_bytes(), cudaMemcpyHostToDevice,
+                                           stream));
+            }
+            restore_tokens = nullptr;
+        }
         if (head) {
             for (int row = 0; row < n; row += chunk) {
                 const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
@@ -3367,8 +3429,16 @@ struct Core : Products {
     }
 
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
-              bool verifies = false, bool more_work = true) {
+              bool verifies = false, bool more_work = true, double share_scale = 1.0) {
         auto& seq = sequences.at(slot);
+        // A recursive piece of fewer than kLendTokens tokens runs without pausing or borrowing
+        // memory, the kept workspace holding it.
+        struct TailLends {
+            const Executor::Between*& current;
+            const Executor::Between* saved;
+            ~TailLends() { current = saved; }
+        } tail_lends{lends, lends};
+        if (lends && input.size() < Executor::kLendTokens) { lends = nullptr; }
         // An image's rows arrive a chunk at a time, and the pages a chunk seals follow it.
         if (input.size() > options.prefill_chunk && input.size() <= prompt_tokens() &&
             (seq.next_image < seq.items.size() || (next && sealed_kv))) {
@@ -3394,24 +3464,37 @@ struct Core : Products {
         back(seq, seq.position + std::uint32_t(input.size()));
         GrowableRegion borrowed;
         Loan loan{*this, borrowed};
-        if (borrows && input.size() > kept_tokens) {
-            borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
-                                   launch_reserve());
+        if (lends || (borrows && input.size() > kept_tokens)) {
+            // While a pause will lend these rows to the other requests' work, the memory left for
+            // their attention caches stays reserved beside them.
+            const std::size_t reserve = launch_reserve() + (lends ? kKvHeadroom : 0);
+            borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())), reserve);
+            if (!borrowed && input.size() > options.prefill_chunk) {
+                // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
+                // rows it may lend, down to chunk by chunk, which compute the same bits.
+                const std::size_t half = half_span(input.size(), options.prefill_chunk);
+                const double whole     = double(input.size());
+                step(slot, input.first(half), 0, 0, false, true,
+                     share_scale * double(half) / whole);
+                step(slot, input.subspan(half), rows, first, verifies, more_work,
+                     share_scale * double(input.size() - half) / whole);
+                return;
+            }
+            if (!borrowed && lends && input.size() <= options.prefill_chunk &&
+                input.size() > kept_tokens && kept_tokens < options.prefill_chunk) {
+                // The room kept free for other requests beside a paused span does not fit: run
+                // this chunk without pausing if its own workspace fits.
+                lends    = nullptr;
+                borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
+                                       launch_reserve());
+            }
             if (borrowed && !lend_peers(std::uint32_t(input.size()))) {
                 give_back(borrowed);
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left on another device "
                                             "for the experts of a prompt chunk; lower "
                                             "--prefill-chunk");
             }
-            if (!borrowed && input.size() > options.prefill_chunk) {
-                // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
-                // rows it may lend, down to chunk by chunk, which compute the same bits.
-                const std::size_t half = half_span(input.size(), options.prefill_chunk);
-                step(slot, input.first(half), 0);
-                step(slot, input.subspan(half), rows, first, verifies, more_work);
-                return;
-            }
-            if (!borrowed && kept_tokens < options.prefill_chunk) {
+            if (!borrowed && input.size() > kept_tokens && kept_tokens < options.prefill_chunk) {
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left for the workspace "
                                             "of a prompt chunk; lower --prefill-chunk");
             }
@@ -3448,15 +3531,53 @@ struct Core : Products {
         }
         if (!graphed) {
             span_rows = static_cast<float*>(borrowed.data());
-            if (borrowed && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
+            if (borrowed &&
+                (lends || std::min(n, int(options.prefill_chunk)) > int(kept_tokens))) {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.data()) +
                                                       std::size_t(n) * span_row);
+            }
+            std::function<void(double)> interrupt;
+            if (lends && borrowed) {
+                // The other call is one like any outside a prompt: it finds none of this one's
+                // memory or modes, and this one its own again, with the inputs the two share.
+                interrupt = [&, between = lends](double share) {
+                    // A run() the other work starts must not see this call's tokens to restore.
+                    restore_tokens = nullptr;
+                    const auto rows_of_call = std::exchange(span_rows, nullptr);
+                    const auto scratch_of   = std::exchange(prompt_scratch, nullptr);
+                    const auto pause_of     = std::exchange(pause, nullptr);
+                    const auto lends_of     = std::exchange(lends, nullptr);
+                    const std::array modes{std::exchange(prompting, false),
+                                           std::exchange(reads_ahead, false),
+                                           std::exchange(keeps_decoded, false),
+                                           std::exchange(integer_layers, false),
+                                           std::exchange(fast_experts, false)};
+                    (*between)(share);
+                    // The other request's last replay may still wait for its experts, and this
+                    // step's next layer launches kernels on the same stream.
+                    drain_replay();
+                    span_rows      = rows_of_call;
+                    prompt_scratch = scratch_of;
+                    pause          = pause_of;
+                    lends          = lends_of;
+                    prompting      = modes[0];
+                    reads_ahead    = modes[1];
+                    keeps_decoded  = modes[2];
+                    integer_layers = modes[3];
+                    fast_experts   = modes[4];
+                    restore_tokens = &input;
+                    CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), sizeof(at),
+                                               cudaMemcpyHostToDevice, stream));
+                };
+                pause = &interrupt;
             }
             if (next) {
                 run_pipeline(call, n, int(seq.position) + n, int(rows), int(first));
             } else {
-                run(call, n, int(seq.position) + n, int(rows), int(first));
+                run(call, n, int(seq.position) + n, int(rows), int(first), nullptr, true, true,
+                    true, false, share_scale);
             }
+            pause          = nullptr;
             span_rows      = nullptr;
             prompt_scratch = nullptr;
         }
@@ -4387,11 +4508,32 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
     return (*impl_)([&](auto& p) { return p.sequences.at(slot).lora; });
 }
 
-void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
+void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t,
+                       const Between* between) {
     (*impl_)([&](auto& p) {
         ScopedPipelinePrompt prompt_scope(p.prompting, true);
+        struct Lends {
+            decltype(p)& core;
+            ~Lends() { core.lends = nullptr; }
+        } reset{p};
+        p.lends = p.growing && !p.pipeline && !p.sealed_kv && between &&
+                          input.size() >= kLendTokens
+                      ? between
+                      : nullptr;
         p.prompt(slot, input, rows);
     });
+}
+
+std::uint32_t Executor::kept_tokens() const {
+    return (*impl_)([](auto& p) { return p.kept_tokens; });
+}
+
+std::size_t Executor::back_bytes(std::uint32_t slot, std::uint32_t end) const {
+    return (*impl_)([&](auto& p) { return p.back_bytes(slot, end); });
+}
+
+bool Executor::can_map(std::size_t bytes) const {
+    return (*impl_)([&](auto& p) { return p.can_map(bytes); });
 }
 
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
