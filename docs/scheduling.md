@@ -280,9 +280,11 @@ interleaving to 0.73 s with it (chat 17.55 vs 22.69 s, long first token 15.3 vs 
 reply matched the alone run. With `--lookup-ngram 8`, the gap fell from 9.42 s to 0.75 s (chat 17.56
 vs 22.91 s, long 15.2 vs 20.5 s); the long wording differed by one word between the alone and busy
 arms even with interleaving off, so that arm's parity is model concurrency nondeterminism, not a
-pause failure.
+pause failure. On a second RTX 3090 the gap fell from 8.94 to 0.17 s (`--spec none`, 12 thousand
+prompt tokens, chat 17.3 vs 19.8 s, long first token 14.0 vs 16.6 s); there too the long reply
+beside the chat was worded differently from the alone one, the same with the option off and on.
 
-On another RTX 3090 at 350 W, DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_M (`--ngram-table <Engram>
+On that card, at 350 W, DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_M (`--ngram-table <Engram>
 --max-context 32768 --max-concurrency 2 --expert-residency disk`, 125 GB of RAM for 117 GiB of
 weights), one run an arm: a 12,203-token prompt, which this family reads in one step, arrived while
 a 900-token chat was already decoding. The long reply matched the alone run in every arm.
