@@ -1039,7 +1039,7 @@ void test_prompt_and_output() {
         const auto constrained = [&](std::vector<std::string> tools) {
             auto input                    = user_prompt("Weather in Paris?");
             input.options.enable_thinking = false;
-            input.options.strict_tools    = true;
+            input.options.strict_tools    = ninfer::StrictTools::Unset;
             input.options.tool_jsons      = std::move(tools);
             return frontend.make_output_session(frontend.prepare(std::move(input)), {}, {}, {}, {})
                 .grammar_state();

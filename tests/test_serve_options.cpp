@@ -2579,15 +2579,25 @@ int main() {
                           "--no-structured-output-instruction was not an on-by-default switch");
         bool strict_without_grammar_rejected = false;
         try {
-            (void)parse({"ninfer-serve", "model.ninfer", "--strict-tools"});
+            (void)parse({"ninfer-serve", "model.ninfer", "--strict-tools", "all"});
         } catch (const std::invalid_argument&) { strict_without_grammar_rejected = true; }
-        failures += check(strict_without_grammar_rejected &&
-                              parse({"ninfer-serve", "model.ninfer", "--structured-output",
-                                     "--strict-tools"})
-                                  .strict_tools &&
-                              !parse({"ninfer-serve", "model.ninfer", "--structured-output"})
-                                   .strict_tools,
-                          "--strict-tools is an off-by-default switch that needs "
+        bool unknown_strictness_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--structured-output", "--strict-tools",
+                         "some"});
+        } catch (const std::invalid_argument&) { unknown_strictness_rejected = true; }
+        const auto strictness = [&](const char* mode) {
+            return parse({"ninfer-serve", "model.ninfer", "--structured-output", "--strict-tools",
+                          mode})
+                .strict_tools;
+        };
+        failures += check(strict_without_grammar_rejected && unknown_strictness_rejected &&
+                              strictness("unset") == ninfer::StrictTools::Unset &&
+                              strictness("all") == ninfer::StrictTools::All &&
+                              strictness("off") == ninfer::StrictTools::Declared &&
+                              parse({"ninfer-serve", "model.ninfer", "--structured-output"})
+                                      .strict_tools == ninfer::StrictTools::Declared,
+                          "--strict-tools is off by default, takes off, unset or all, and needs "
                           "--structured-output");
         const ServeOptions headroom = parse({"ninfer-serve", "model.ninfer", "--kv-capacity",
                                              "auto", "--vram-headroom-mib", "512"});

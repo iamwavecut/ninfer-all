@@ -1003,9 +1003,9 @@ Enforce response formats (JSON, JSON Schema, regex, choice, GBNF) and strict too
 
 #### `--strict-tools`
 
-**Default** off
+`--strict-tools off|unset|all` · **Default** off
 
-Treat a tool whose definition has no `strict` as strict, for clients that never send the flag; needs `--structured-output` (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
+Treat tools as strict that do not ask for it: `unset` those whose definition has no `strict`, `all` also those with `strict: false`, which some clients send on every tool; needs `--structured-output` (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
 
 #### `--banned-script`
 

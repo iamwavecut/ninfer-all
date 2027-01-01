@@ -499,7 +499,7 @@ void make_strict(Contract::Tool& tool, const Json& parameters) {
     if (!tool.strict) { tool.schema_json.clear(); }
 }
 
-Contract::Tool compile_tool_contract(const Json& definition, bool strict_tools) {
+Contract::Tool compile_tool_contract(const Json& definition, StrictTools strict_tools) {
     Contract::Tool contract;
     if (!definition.is_object()) { return contract; }
     const auto function = definition.find("function");
@@ -519,7 +519,10 @@ Contract::Tool compile_tool_contract(const Json& definition, bool strict_tools) 
                                    : std::string(R"({"type":"object","properties":{}})");
     }
     if (schema == function->end() || !schema->is_object()) { return contract; }
-    if (strict_tools && !says) { make_strict(contract, *schema); }
+    if (!contract.strict && (strict_tools == StrictTools::All ||
+                             (strict_tools == StrictTools::Unset && !says))) {
+        make_strict(contract, *schema);
+    }
     Parameters parameters = SchemaReader(*schema).parameters();
     const auto required    = schema->find("required");
     const auto is_required = [&](const std::string& name) {
@@ -562,7 +565,7 @@ bool same_contract(const Contract::Tool& lhs, const Contract::Tool& rhs) {
     return true;
 }
 
-void append_tool_contract(Contract& contracts, const Json& definition, bool strict_tools) {
+void append_tool_contract(Contract& contracts, const Json& definition, StrictTools strict_tools) {
     Contract::Tool compiled = compile_tool_contract(definition, strict_tools);
     if (compiled.name.empty()) { return; }
     const auto existing =
@@ -1798,7 +1801,7 @@ const ToolCallOutputContract::Tool* declared_tool(std::string_view name,
 
 std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
-                                std::string_view forced_tool_name, bool strict_tools) {
+                                std::string_view forced_tool_name, StrictTools strict_tools) {
     if (!enabled) { return {}; }
     auto contract                    = std::make_shared<ToolCallOutputContract>();
     contract->enforce_declared_names = true;

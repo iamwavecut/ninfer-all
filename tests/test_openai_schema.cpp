@@ -797,9 +797,9 @@ int test_tools() {
                       "a strict tool was refused instead of advisory without grammar masks");
     {
         // --strict-tools reaches the prompt beside tools only, and a tool without the flag stays
-        // apart from one that says false.
+        // apart from one that says false, which `all` covers.
         ServeOptions server;
-        server.strict_tools = true;
+        server.strict_tools = ninfer::StrictTools::All;
         const auto made     = [&](const Json& request) {
             const GenerationRequest generation = parse(request).generation;
             return to_prompt_input(generation, resolve_prompt_semantics(generation, server), {});
@@ -807,13 +807,14 @@ int test_tools() {
         Json unsaid = body;
         unsaid["tools"][0]["function"].erase("strict");
         const auto strict_by_default = made(unsaid);
-        failures += check(strict_by_default.options.strict_tools &&
+        failures += check(strict_by_default.options.strict_tools == ninfer::StrictTools::All &&
                               strict_by_default.options.tool_jsons[0].find("strict") ==
                                   std::string::npos &&
-                              !prompt(parse(unsaid).generation).options.strict_tools,
+                              prompt(parse(unsaid).generation).options.strict_tools ==
+                                  ninfer::StrictTools::Declared,
                           "--strict-tools did not reach a tool without strict");
         unsaid["tool_choice"] = "none";
-        failures += check(!made(unsaid).options.strict_tools,
+        failures += check(made(unsaid).options.strict_tools == ninfer::StrictTools::Declared,
                           "--strict-tools reached a request without tools");
     }
     body["tools"] = Json::array({Json{{"type", "custom"},

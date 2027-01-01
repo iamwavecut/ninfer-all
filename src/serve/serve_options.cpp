@@ -788,9 +788,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                regex, choice, GBNF) and strict tool arguments;\n"
            "                                reserves the grammar masks and adds a grammar\n"
            "                                stage to every DFlash round\n"
-           "  --strict-tools                a tool without strict in its definition is strict,\n"
-           "                                for clients that never send it; needs\n"
-           "                                --structured-output\n"
+           "  --strict-tools off|unset|all  tools that are strict without strict: true in their\n"
+           "                                definition: unset takes those without strict, all\n"
+           "                                also those with strict: false, for clients that\n"
+           "                                send it on every tool; needs --structured-output\n"
+           "                                (default: off)\n"
            "  --banned-script NAME          a Unicode script (Han, Hiragana, Katakana,\n"
            "                                Hangul, CJK, ...) whose letters the reply to a\n"
            "                                request without banned_scripts never contains;\n"
@@ -2099,7 +2101,17 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "unconstrained-response-format", [&](bool on) { options.unconstrained_response_format = on; })) {
             continue;
         }
-        if (product::switch_option(arg, "strict-tools", [&](bool on) { options.strict_tools = on; })) {
+        if (arg == "--strict-tools") {
+            const std::string mode = require_value("--strict-tools");
+            if (mode == "off") {
+                options.strict_tools = ninfer::StrictTools::Declared;
+            } else if (mode == "unset") {
+                options.strict_tools = ninfer::StrictTools::Unset;
+            } else if (mode == "all") {
+                options.strict_tools = ninfer::StrictTools::All;
+            } else {
+                throw std::invalid_argument("--strict-tools must be off, unset or all");
+            }
             continue;
         }
         if (product::switch_option(arg, "structured-output-instruction", [&](bool on) { options.structured_output_instruction = on; })) {
@@ -2423,7 +2435,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             throw std::invalid_argument("--banned-script requires --structured-output");
         }
     }
-    if (options.strict_tools && !options.structured_output) {
+    if (options.strict_tools != ninfer::StrictTools::Declared && !options.structured_output) {
         throw product::OptionConflict({"strict-tools", "structured-output"},
                                       "--strict-tools requires --structured-output");
     }
