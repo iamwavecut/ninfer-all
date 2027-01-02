@@ -6,6 +6,7 @@
 
 #include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
+#include "runtime/contract/quoted_lookup.h"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,35 @@ using namespace ninfer::runtime;
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
+}
+
+void quoted_copies_are_bounded_and_local() {
+    struct Bytes {
+        std::string token_bytes(TokenId x) const { return std::string(1, char(x)); }
+
+        std::vector<TokenId> tokenize_text(std::string_view text, bool special = false) const {
+            require(!special, "quoted lookup requests literal text");
+            return {text.begin(), text.end()};
+        }
+    } bytes;
+
+    const auto prompt = bytes.tokenize_text("raw title - SectionB\\gamma has \"value\".\nEnd.");
+    for (auto [suffix, expected] : std::vector<std::pair<std::string, std::string>>{
+             {R"(abcde\\beta SectionB)", R"(\\gamma has \"v)"},
+             {R"(abcde\"mess\" SectionB)", R"(\\\\gamma has \)"},
+             {"Short", ""},
+             {"aabbccddeeff SectionB", ""},
+             {R"(other\"text different)", ""}}) {
+        QuotedLookup index;
+        const auto generated = bytes.tokenize_text(suffix);
+        index.prepare(bytes, prompt, generated);
+        TokenId out[64]{};
+        const auto n = index.draft(generated, 64, out);
+        require(std::string(out, out + n) == expected, "wrong escaped continuation");
+        require(index.draft(generated, 2, out) <= 2, "copy exceeds the step budget");
+        require(index.draft(generated, 0, out) == 0, "zero step budget");
+        require(QuotedLookup{}.draft(generated, 64, out) == 0, "shared state across requests");
+    }
 }
 
 void continues_the_earlier_occurrence() {
@@ -585,6 +615,7 @@ int main() {
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();
         replacement_and_rewind_drop_old_links();
+        quoted_copies_are_bounded_and_local();
         continues_the_earlier_occurrence();
         extends_only_strong_matches_in_committed_history();
         a_miss_reports_zero();

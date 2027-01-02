@@ -1,3 +1,6 @@
+#include "ops/common/device_tier.h"
+#include <cstdlib>
+#include <string_view>
 #include "ops/kv_cache/row128_rotate.h"
 #include "models/muse_glimmer/kernels.h"
 #include "core/fractional_q4.cuh"
@@ -461,6 +464,8 @@ __device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, 
            std::int64_t(slot) * p.scale_row;
 }
 
+#include "verify_mma.cuh"
+
 // The paired grid owns exactly those splits with the same keys in both rows. A second
 // grid handles the two causal tails and pairs that straddle a change of split size.
 enum class SplitRows { Single, Pair, Remainder };
@@ -857,6 +862,22 @@ __global__ void compact_tree_kernel(TreeCommit a) {
     ninfer::pdl::arch_enter();
     const auto& layer = a.layers[blockIdx.x];
     const int h = blockIdx.y / 2;
+    if (layer.kc) {
+        // One lane owns each chunk on the whole monotonic path. An ancestor is
+        // always earlier than its child. Copy packed exponents without re-encoding.
+        auto* data   = (blockIdx.y & 1 ? layer.vc : layer.kc) + h * layer.stride;
+        auto* scales = (blockIdx.y & 1 ? layer.vs : layer.ks) + h * layer.scale_stride;
+        for (int i = 1; i < a.count; i++) {
+            if (a.path[i] == i) continue;
+            int dst = a.base + i, src = a.base + a.path[i];
+            if (threadIdx.x < 8)
+                reinterpret_cast<uint4*>(data)[dst * 8 + threadIdx.x] =
+                    reinterpret_cast<uint4*>(data)[src * 8 + threadIdx.x];
+            if (threadIdx.x == 8)
+                reinterpret_cast<unsigned*>(scales)[dst] = reinterpret_cast<unsigned*>(scales)[src];
+        }
+        return;
+    }
     auto* plane = (blockIdx.y & 1 ? layer.values : layer.keys) + h * layer.stride;
     auto* vectors = reinterpret_cast<uint4*>(plane) + threadIdx.x;
     for (int i = 1; i < a.count; ++i) {
@@ -885,9 +906,36 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     if (args.batch <= 0) { return; }
     const dim3 grid(args.batch, args.kv_heads, args.splits);
     const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
-    if (args.paths) {
+    // Experimental, opt in at process startup. The production route remains available.
+    static const bool enabled = [] {
+        const char* v = std::getenv("NINFER_VERIFY_MMA");
+        return v && std::string_view(v) == "1";
+    }();
+    if (enabled && args.ring == 0 && args.batch >= 4 &&
+        args.query_heads == kGroup * args.kv_heads && (!args.paths || args.batch <= 32) &&
+        kc == vc && (kc == KvCoding::F16 || kc == KvCoding::Mxfp8) &&
+        ops::current_device_tier() >= ops::DeviceTier::Ampere) {
+        const dim3 shared((args.batch + 3) / 4, args.kv_heads, args.splits);
+        if (args.paths && kc == KvCoding::Mxfp8)
+            ninfer::pdl::launch_arch(shared, 128, 0, stream,
+                                     verify_mma_kernel<KvCoding::Mxfp8, true>, args);
+        else if (args.paths)
+            ninfer::pdl::launch_arch(shared, 128, 0, stream, verify_mma_kernel<KvCoding::F16, true>,
+                                     args);
+        else if (kc == KvCoding::F16)
+            ninfer::pdl::launch_arch(shared, 128, 0, stream,
+                                     verify_mma_kernel<KvCoding::F16, false>, args);
+        else
+            ninfer::pdl::launch_arch(shared, 128, 0, stream,
+                                     verify_mma_kernel<KvCoding::Mxfp8, false>, args);
+    } else if (args.paths && !args.ring && args.batch <= 32 && kc == KvCoding::Mxfp8 && kc == vc) {
+        ninfer::pdl::launch_arch(
+            grid, kDecodeThreads, 0, stream,
+            decode_attention_kernel<KvCoding::Mxfp8, KvCoding::Mxfp8, SplitRows::Single, true>,
+            args);
+    } else if (args.paths) {
         if (kc != KvCoding::F16 || vc != KvCoding::F16 || args.batch > 32) {
-            throw std::invalid_argument("tree attention needs F16 and at most 32 rows");
+            throw std::invalid_argument("tree attention needs F16 or MXFP8 and at most 32 rows");
         }
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
             decode_attention_kernel<KvCoding::F16, KvCoding::F16, SplitRows::Single, true>, args);

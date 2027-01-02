@@ -117,8 +117,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument(
             "--draft-gemv-order requires one GPU, unsealed F16 KV and W4A16 decode");
     }
-    if (speculative.draft_tree && (options.tensor_parallel || kv.quantized() || kv.sealed())) {
-        throw std::invalid_argument("--draft-tree requires one GPU and unsealed F16 KV");
+    if (speculative.draft_tree && (options.tensor_parallel || !kv.supports_tree())) {
+        throw std::invalid_argument("--draft-tree requires one GPU and unsealed F16 or MXFP8 KV");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));

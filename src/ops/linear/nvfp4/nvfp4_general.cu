@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <string_view>
 #include "core/work_observer.h"
 #include "ninfer/ops/nvfp4_decode.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
@@ -161,6 +163,15 @@ void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream
     const bool alternate = tokens <= 8 && WorkObserver::current &&
         WorkObserver::choose({WorkShape::nvfp4, w.n, w.k, tokens, false,
                               std::is_same_v<Output, LinearFp32Output>, w.n}) == 1;
+    // Three resident blocks requested, same four K partitions.
+    static const bool tuned = []() {
+        const char* v = std::getenv("NINFER_HEAD16");
+        return v && std::string_view(v) == "1";
+    }();
+    if (tuned && current_device_blackwell() && tokens == 16 && w.k == 6656 && w.n == 202112) {
+        using Route = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 4, 2, 2, 3>, 6656>;
+        return launch_nvfp4_a16_sliced_k_mma<Route>(p, output, epilogue, stream);
+    }
     if (launch_static_k<K6656>(p, output, stream, alternate) ||
         launch_static_k<K4096>(p, output, stream, alternate) ||
         launch_static_k<K19968>(p, output, stream, alternate)) {

@@ -529,7 +529,7 @@ one-token decode. Use one slot, one GPU, unsealed F16 KV and W4A16 decode, witho
 
 For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#proposal-trees)
 with explicit `--spec dflash2`, verify alternate continuations. Use one slot, one GPU,
-unsealed F16 KV and a fixed draft limit. This disables timed probes and excludes
+unsealed F16 or MXFP8 KV and a fixed draft limit. This disables timed probes and excludes
 probability floors. Context lookup takes priority. Greedy requests without penalties,
 grammar, banned words or logprobs use the tree when there is no copy. Other requests
 use the chain.

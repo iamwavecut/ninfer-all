@@ -231,6 +231,50 @@ DFlash2-proposal purpose; compact-batch row does not define random identity. Exa
 tie-breaking and storage are in
 [`candidate_selector.h`](../../include/ninfer/ops/candidate_selector.h).
 
+## Profiling Muse verification
+
+To compare proposal trees with a fixed chain, keep the context, prompt, sampling and
+draft depth fixed and restart between runs. Use one GPU and one execution slot for a tree.
+A tree stores each node in its own physical row. Its depth sets the rotary position and
+the ancestor mask selects the history. On commit the MXFP8 path copies 128 codes and four
+group exponents per selected K and V row. The two planes have separate head strides.
+No row is requantized. The sliding layers continue to use their F16 rings.
+
+The following process switches select experimental routes for diagnosis. Set a switch
+to `1` before starting the process. Unset all four to use the regular routes.
+
+- `NINFER_VERIFY_MMA` groups up to four rows of full attention, each with 16 query heads
+  per KV head and dimension 128. A warp processes one row. Warps reading the same sequence
+  share 16-key tiles. A tree's physical suffix belongs to split zero. The route needs
+  at least four rows, F16 or MXFP8 KV and an Ampere or newer compiled device tier.
+  The tensor cores take half-precision inputs to QK and PV. Accumulation and softmax
+  use FP32. Rounding can change greedy continuations, so compare numerical error and
+  task outcomes as well as acceptance and elapsed time.
+- `NINFER_QUOTED_LOOKUP` adds a proposal source alongside context lookup for sequence
+  frontends with byte decoding and literal text tokenization. After an escape appears
+  in the output, the request indexes an escaped or twice-escaped copy of its own prompt.
+  Reconstruction stops above 2 MiB of source text or 1,048,576 re-encoded tokens.
+  This adds CPU tokenization and request-local memory. A match takes at least four
+  tokens, or six if replacing an ordinary match, and proposes at most 31 within the
+  copy budget. Table continuations retain priority. The target verifies every proposal.
+- On Blackwell, `NINFER_MLP16` selects a 16-token NVFP4 A4 tile at 8–16 input rows
+  for FP32 output and `(N, K)` of `(39936, 6656)` or `(6656, 19968)`.
+  `NINFER_HEAD16` selects a sliced A16 schedule at 16 input rows for
+  `(202112, 6656)`. Both leave the weight and activation encodings intact.
+
+A single-slot diagnostic configuration for a local model is
+
+```sh
+NINFER_VERIFY_MMA=1 NINFER_QUOTED_LOOKUP=1 NINFER_MLP16=1 NINFER_HEAD16=1 \
+  ninfer-serve "$MODEL" --host 127.0.0.1 --config "$CFG" --max-concurrency 1 \
+  --kv-dtype mxfp8 --spec dflash2 --draft-tokens 15 --draft-tree 15 \
+  --lookup-ngram 6 --lookup-draft-tokens 31
+```
+
+For simultaneous execution remove `--draft-tree 15` and set the execution slot count.
+Measure aggregate generation over wall time and the time to first output including
+queueing. A wider client queue alone cannot make a single tree slot execute two requests.
+
 ## Target verification and committed prefix
 
 For each request, let P be the number of proposals that can be verified this round, `0<=P<=K`,

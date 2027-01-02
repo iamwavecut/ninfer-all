@@ -1,3 +1,4 @@
+#include "runtime/contract/quoted_lookup.h"
 #include "ops/common/device_route_scope.h"
 #include "models/dspine/proposal_tree.h"
 #include "runtime/engine/idle_profile.h"
@@ -273,6 +274,7 @@ struct SequenceCore<Instance>::Request {
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
     runtime::LookupIndex lookup_index;
+    runtime::QuotedLookup quoted;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -3082,9 +3084,25 @@ struct SequenceCore<Instance>::Impl {
     std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
-        const std::uint32_t found = runtime::lookup_draft(
+        std::uint32_t found = runtime::lookup_draft(
             ledger, lookup_ngram, std::min(steps, copies), out, slots[r.slot].lookup_cursor,
             &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
+        if constexpr (requires {
+                          instance.frontend.token_bytes(TokenId{});
+                          instance.frontend.tokenize_text("", false);
+                      }) {
+            if (runtime::QuotedLookup::enabled() && lookup_ngram && copies &&
+                !slots[r.slot].lookup_cursor.rows) {
+                const auto prefix = r.prompt_tokens.size();
+                if (ledger.size() > prefix) {
+                    r.quoted.prepare(instance.frontend, r.prompt_tokens,
+                                     std::span<const TokenId>(ledger).subspan(prefix));
+                    const auto alt =
+                        r.quoted.draft(ledger, std::min(steps, copies), out, found ? 6u : 4u);
+                    if (alt) { found = alt; }
+                }
+            }
+        }
         ledger.pop_back();
         return found;
     }

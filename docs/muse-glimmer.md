@@ -388,7 +388,9 @@ Each node attends to the original context and its own ancestors, including itsel
 The target selects the next token at each visited node. Only the selected path
 enters the KV cache and DFlash2 state. The final target token starts the next step.
 
-Use one GPU, one slot and unsealed F16 KV. The tree disables timed probes. Omit
+Use one GPU, one slot and unsealed F16 or MXFP8 KV. With MXFP8 the selected path
+retains its original codes and group exponents. See the [verification diagnostics](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#profiling-muse-verification)
+for measuring the cost of this step. The tree disables timed probes. Omit
 probability floors and adaptive drafting. Sampling, token penalties,
 grammar, banned words and logprobs use ordinary chain verification.
 

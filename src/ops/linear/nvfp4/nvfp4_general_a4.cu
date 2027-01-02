@@ -1,5 +1,8 @@
+#include <cstdlib>
+#include <string_view>
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/common/blackwell_routes.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear/common/wave_tiles.h"
 #include "ops/linear/nvfp4/nvfp4_launch_unified.cuh"
 
@@ -82,6 +85,18 @@ void nvfp4_general_a4(const Tensor& x, const Weight& w, Tensor& out, WorkspaceAr
         return;
     }
     launch_nvfp4_a4_quantize(x, w, scratch, Nvfp4ScaleLayout::RowMajor, stream);
+    // Tune only the two Muse MLP shapes. Same quantizer, same MMA reduction order.
+    // Both dimensions exactly tile these blocks. No policy change above 16 inputs.
+    static const bool narrow = []() {
+        const char* v = std::getenv("NINFER_MLP16");
+        return v && std::string_view(v) == "1";
+    }();
+    if (narrow && current_device_blackwell() && out.dtype == DType::FP32 && tokens >= 8 &&
+        tokens <= 16 && ((w.n == 39936 && w.k == 6656) || (w.n == 6656 && w.k == 19968))) {
+        using T16R32 = Nvfp4A4MmaSchedule<16, 32, 256, 1, 4, 4, 2>;
+        return launch_schedule<T16R32>(w, LinearFp32Output{static_cast<float*>(out.data), w.n},
+                                       scratch, tokens, stream);
+    }
     if (out.dtype == DType::FP32) {
         launch_mma(tile, w, LinearFp32Output{static_cast<float*>(out.data), w.n}, scratch, tokens,
                    stream);

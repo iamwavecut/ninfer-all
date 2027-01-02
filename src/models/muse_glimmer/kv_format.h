@@ -40,6 +40,11 @@ struct KvFormat {
     KvCoding key = KvCoding::F16, value = KvCoding::F16;
     bool rotated_keys = false;
 
+    // A selected tree path needs a lossless physical-row copy for both planes.
+    [[nodiscard]] bool supports_tree() const noexcept {
+        return !sealed() && key == value && (key == KvCoding::F16 || key == KvCoding::Mxfp8);
+    }
+
     // Stores its rows in quantized planes; a sealed cache has none.
     [[nodiscard]] bool quantized() const noexcept { return key != KvCoding::F16; }
 

@@ -2607,6 +2607,7 @@ struct Executor::Impl {
             const bool fused =
                 quantized && kv.key == KvCoding::Mxfp8 && kv.value == KvCoding::Mxfp8;
             if (fused) {
+                qa.slots = tree ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
                 kernels::qkv_post_mxfp8(qa, p.k_plane, p.v_plane, stream);
             } else if (seals || quantized) {
                 // Row r's K and V at a workspace staging: a sealed call's rows [r][KV heads][D],
@@ -2798,9 +2799,9 @@ struct Executor::Impl {
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}, const dspine::ProposalTree* tree = nullptr) {
         const int n = int(sequences.size());
-        if (tree && (!options.draft_tree || n != 1 || sequences.front() != 0 ||
-                     options.sequences != 1 || tokens.size() > 32 || kv.quantized() ||
-                     kv.sealed() || model.ranks() != 1)) {
+        if (tree &&
+            (!options.draft_tree || n != 1 || sequences.front() != 0 || options.sequences != 1 ||
+             tokens.size() > 32 || !kv.supports_tree() || model.ranks() != 1)) {
             throw std::invalid_argument("invalid Muse tree verification");
         }
         if (verify_drafts == 0 || n <= 0 ||
@@ -3642,6 +3643,15 @@ void Executor::compact_tree(std::span<const std::int32_t> path) {
     for (const auto& layer : impl_->layers) {
         a.layers[a.blocks++] = {static_cast<__half*>(layer.k.p), static_cast<__half*>(layer.v.p),
                                 layer.head_stride, layer.ring};
+        if (layer.k_plane.coding == KvCoding::Mxfp8) {
+            auto& dst        = a.layers[a.blocks - 1];
+            dst.stride       = layer.k_plane.code_head;
+            dst.scale_stride = layer.k_plane.scale_head;
+            dst.kc           = layer.k_plane.codes;
+            dst.vc           = layer.v_plane.codes;
+            dst.ks           = layer.k_plane.scales;
+            dst.vs           = layer.v_plane.scales;
+        }
     }
     kernels::compact_tree(a, impl_->stream);
 }

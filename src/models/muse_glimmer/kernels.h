@@ -115,6 +115,9 @@ struct TreeCommit {
         __half *keys, *values;
         std::int64_t stride;
         int ring;
+        // MXFP8 uses byte strides between heads, with independent plane padding.
+        std::int64_t scale_stride{};
+        std::uint8_t *kc{}, *vc{}, *ks{}, *vs{};
     } layers[52];
     int path[16];
     int base, count, heads, blocks;

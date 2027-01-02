@@ -1264,12 +1264,59 @@ void load_case(const char* name, KvCoding coding, std::mt19937& rng, int prefix 
     report(wrong == 0, std::string(name) + " kv_load slots [17, 260): wrong " + std::to_string(wrong));
 }
 
+// Commit the non-contiguous branch 0 -> 2 -> 4 -> 5. Each head is padded
+// independently. Check both K and V, including all bytes outside the destination.
+void compact_mxfp8_tree() {
+    constexpr int code_stride = 12 * 128, scale_stride = 16 * 4;
+    constexpr int heads = 2;
+    k::TreeCommit tree{};
+    tree.base        = 3;
+    tree.blocks      = 1;
+    tree.heads       = heads;
+    const int path[] = {0, 2, 4, 5};
+    tree.count       = 4;
+    std::copy_n(path, tree.count, tree.path);
+    auto& layer        = tree.layers[0];
+    layer.stride       = code_stride;
+    layer.scale_stride = scale_stride;
+    const auto init    = [](int bytes, int seed) {
+        std::vector<std::uint8_t> v(bytes);
+        for (int j = 0; j < bytes; ++j) { v[j] = std::uint8_t((17 * j + seed) % 251); }
+        return v;
+    };
+    auto kc = init(code_stride * heads, 1), vc = init(code_stride * heads, 2);
+    auto ks = init(scale_stride * heads, 3), vs = init(scale_stride * heads, 4);
+    auto dkc = upload(kc), dvc = upload(vc), dks = upload(ks), dvs = upload(vs);
+    layer.kc = ptr<std::uint8_t>(dkc);
+    layer.vc = ptr<std::uint8_t>(dvc);
+    layer.ks = ptr<std::uint8_t>(dks);
+    layer.vs = ptr<std::uint8_t>(dvs);
+    k::compact_tree(tree, nullptr);
+    check(cudaDeviceSynchronize(), "compact_tree MXFP8");
+    const auto match = [&](auto& bytes, auto& buffer, int stride, int width) {
+        const auto original = bytes;
+        for (int h = 0; h < heads; ++h) {
+            for (int j = 0; j < tree.count; ++j) {
+                const auto base = h * stride + tree.base * width;
+                std::copy_n(original.data() + base + path[j] * width, width,
+                            bytes.data() + base + j * width);
+            }
+        }
+        return download<std::uint8_t>(buffer, bytes.size()) == bytes;
+    };
+    report(match(kc, dkc, code_stride, 128) && match(vc, dvc, code_stride, 128) &&
+               match(ks, dks, scale_stride, 4) && match(vs, dvs, scale_stride, 4),
+           "MXFP8 tree compaction preserves every selected code and exponent");
+}
+
 void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool rotated,
                           const std::vector<int>& positions, const std::vector<int>& sequences,
-                          int splits, std::mt19937& rng, KvTransforms transform = {}) {
+                          int splits, std::mt19937& rng, KvTransforms transform = {},
+                          const std::vector<std::vector<int>>& paths = {}) {
     const int b = int(positions.size());
-    Plane kp(key, 2, *std::max_element(positions.begin(), positions.end()) + 1, rotated),
-        vp(value, 2, kp.slots);
+    const int slots = paths.empty() ? *std::max_element(positions.begin(), positions.end()) + 1
+                                    : positions.front() + b;
+    Plane kp(key, 2, slots, rotated), vp(value, 2, kp.slots);
     std::vector<bool> written;
     kp.width = transform.hadamard;
     if (transform.keys()) { kp.enable_center(32); }
@@ -1285,6 +1332,12 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
                  partial(k::decode_attention_workspace_floats(b, kQuery, splits) * 4),
                  out(std::size_t(b) * kQuery * kD * 2);
     k::DecodeAttentionArgs a;
+    std::vector<std::int32_t> masks(b);
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        for (int ancestor : paths[i]) { masks[i] |= 1 << ancestor; }
+    }
+    DeviceBuffer dm = upload(masks);
+    if (!paths.empty()) { a.paths = ptr<std::int32_t>(dm); }
     a.q           = ptr<float>(dq);
     a.k_plane     = kp.view();
     a.v_plane     = vp.view();
@@ -1325,7 +1378,8 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
     const double rms = attention_error(
         b, positions, 0, 0, q, gates, scale, got,
         [&](int s, int kv, int slot, int i) { return hk.half(kp.row(s, kv, slot), i); },
-        [&](int s, int kv, int slot, int i) { return hv.half(vp.row(s, kv, slot), i); }, seqs);
+        [&](int s, int kv, int slot, int i) { return hv.half(vp.row(s, kv, slot), i); }, seqs,
+        paths);
     report(rms < 6e-3, std::string(name) + " decode_attention rows " + std::to_string(b) +
                            " splits " + std::to_string(splits) + " rms " + num(rms));
     bool refused = false;
@@ -1388,6 +1442,15 @@ int main() {
         const std::vector<std::vector<int>> paths{
             {0}, {0, 1}, {0, 2}, {0, 1, 3}, {0, 2, 4}, {0, 2, 4, 5}};
         attention_case({0, 0, 1, {0, 1, 1, 2, 2, 3}, 6, paths}, rng);
+        // Logical depth and physical storage diverge, including across a tile boundary.
+        for (const int start : {0, 15, 2047}) {
+            plane_attention_case("MXFP8 tree", KvCoding::Mxfp8, KvCoding::Mxfp8, false,
+                                 {start, start + 1, start + 1, start + 2, start + 2, start + 3},
+                                 std::vector<int>(6), 16, rng, {}, paths);
+        }
+        plane_attention_case("MXFP8 mixed sequences", KvCoding::Mxfp8, KvCoding::Mxfp8, false,
+                             {4, 5, 48, 49, 6}, {0, 0, 1, 1, 0}, 12, rng);
+        compact_mxfp8_tree();
         attention_case({2560, kWindow, 16, {2558, 2559, 2559, 2560, 2560, 2561}, 6, paths}, rng);
         attention_case({2560, kWindow, 16, {0}}, rng);
         attention_case({2560, kWindow, 16, {5, 2047}}, rng);
