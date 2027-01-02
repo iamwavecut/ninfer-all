@@ -563,7 +563,8 @@ drafts. Over 1,536 positions of four answers the log probabilities of the text d
 the absolute values, by 0.44 at the 99th percentile and by 0.88 at most, the most likely token at 1.7 % of
 the positions, and the loss was 0.346 against 0.347. Of the answers above, the edit was the same text with
 drafts and without; the others parted after 150 to 608 characters. A round whose last drafts are rejected left
-the same bits as a round kept whole.
+the same bits as a round kept whole. The server times rounds against single steps and runs the faster, so
+two runs of one request may draft at different tokens and part too; without drafts they give the same text.
 
 ## Drafts by context lookup
 
