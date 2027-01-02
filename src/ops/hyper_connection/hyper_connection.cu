@@ -26,6 +26,7 @@
 #include "ops/common/bf16_lt.h"
 #include "ops/common/cublas_call.h"
 #include "ops/common/device_route_lookup.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/direct_weight.cuh"
 #include "ops/hyper_connection/coded_read.h"
 #include "ops/hyper_connection/column_groups.cuh"
@@ -500,72 +501,105 @@ __device__ __forceinline__ void store_q8_run(const Q8Run& run, std::uint8_t* sta
     }
 }
 
-// hc_down_narrow_kernel over Q8_0 rows, G::kDownQ8Rows of them a CTA: warp w stages run w (1,024
-// inputs) of each, all loads before the first product; lane l then takes the run's 16-byte input
-// vectors l, l + 32, ... (four values of block 4 m + l / 8 each), so a warp's activation loads are
-// contiguous.
-template <class G, class Columns>
-__global__ void __launch_bounds__(G::kDownQ8Warps * 32)
+// The blocks of the narrow down product over Q8_0. Paired: a warp takes two runs one after the other,
+// so half the warps hold twice the rows in the same shared memory and the blocks, each of which
+// reads the activations whole, are half as many.
+template <class G, bool Paired>
+struct NarrowDownQ8 {
+    static constexpr int kPasses = Paired ? 2 : 1;
+    static constexpr int kWarps  = G::kDownQ8Warps / kPasses;
+    static constexpr int kRows   = G::kDownQ8Rows * kPasses;
+};
+
+// hc_down_narrow_kernel over Q8_0 rows, kRows of them a CTA: in pass p warp w stages run
+// w + p * kWarps (1,024 inputs) of each, all loads before the first product; lane l then takes the
+// run's 16-byte input vectors l, l + 32, ... (four values of block 4 m + l / 8 each), so a warp's
+// activation loads are contiguous. A warp's only run is read into registers before the wait for the
+// activations.
+template <class G, bool Paired, class Columns>
+__global__ void __launch_bounds__(NarrowDownQ8<G, Paired>::kWarps * 32)
     hc_down_narrow_q8_kernel(const float* __restrict__ normalized,
                              const std::uint8_t* __restrict__ down,
                              const std::uint8_t* __restrict__ inject, int rows,
                              float* __restrict__ low, float* __restrict__ inject_weights,
                              Columns columns) {
+    using B         = NarrowDownQ8<G, Paired>;
     constexpr int T = Columns::kGroup;
-    __shared__ __align__(16) std::uint8_t staged[G::kDownQ8Warps][G::kDownQ8Rows][kQ8RunBytes];
-    __shared__ float partial[Columns::kBuffers][G::kDownQ8Warps][G::kDownQ8Rows][T];
-    const int row0 = static_cast<int>(blockIdx.x) * G::kDownQ8Rows;
+    __shared__ __align__(16) std::uint8_t staged[B::kWarps][B::kRows][kQ8RunBytes];
+    __shared__ float partial[Columns::kBuffers][B::kWarps][B::kRows][T];
+    const int row0 = static_cast<int>(blockIdx.x) * B::kRows;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    Q8Run runs[G::kDownQ8Rows];
+    const auto stage = [&](int run) {
+        Q8Run runs[B::kRows];
 #pragma unroll
-    for (int r = 0; r < G::kDownQ8Rows; ++r) {
-        const int row = min(row0 + r, rows - 1);
-        const std::uint8_t* base =
-            row < G::kLowrank ? down + std::int64_t(row) * G::kDownQ8RowBytes
-                           : inject + std::int64_t(row - G::kLowrank) * G::kDownQ8RowBytes;
-        runs[r] = load_q8_run(base + std::int64_t(warp) * kQ8RunBytes, lane);
-    }
-#pragma unroll
-    for (int r = 0; r < G::kDownQ8Rows; ++r) { store_q8_run(runs[r], staged[warp][r], lane); }
-    __syncwarp();
-    Q8Quad quads[8][G::kDownQ8Rows];
-#pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        const int vector = lane + 32 * m;
-#pragma unroll
-        for (int r = 0; r < G::kDownQ8Rows; ++r) {
-            quads[m][r] = read_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
+        for (int r = 0; r < B::kRows; ++r) {
+            const int row = min(row0 + r, rows - 1);
+            const std::uint8_t* base =
+                row < G::kLowrank ? down + std::int64_t(row) * G::kDownQ8RowBytes
+                               : inject + std::int64_t(row - G::kLowrank) * G::kDownQ8RowBytes;
+            runs[r] = load_q8_run(base + std::int64_t(run) * kQ8RunBytes, lane);
         }
-    }
-    ninfer::pdl::arch_wait_release();
-    const float* const x0 = ninfer::pdl::arch_coherent(normalized) + warp * 32 * kQ8Values;
-    for (int group = 0; group < columns.groups(); ++group) {
-        auto& sums                   = partial[columns.buffer(group)];
-        float acc[G::kDownQ8Rows][T] = {};
+#pragma unroll
+        for (int r = 0; r < B::kRows; ++r) { store_q8_run(runs[r], staged[warp][r], lane); }
+        __syncwarp();
+    };
+    Q8Quad quads[Paired ? 1 : 8][B::kRows];
+    if constexpr (!Paired) {
+        stage(warp);
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
             const int vector = lane + 32 * m;
-            float4 w[G::kDownQ8Rows];
 #pragma unroll
-            for (int r = 0; r < G::kDownQ8Rows; ++r) { w[r] = quads[m][r].values(); }
+            for (int r = 0; r < B::kRows; ++r) {
+                quads[m][r] = read_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
+            }
+        }
+    }
+    ninfer::pdl::arch_wait_release();
+    const float* const inputs = ninfer::pdl::arch_coherent(normalized);
+    for (int group = 0; group < columns.groups(); ++group) {
+        auto& sums             = partial[columns.buffer(group)];
+        float acc[B::kRows][T] = {};
 #pragma unroll
-            for (int j = 0; j < T; ++j) {
-                const float4 x = *reinterpret_cast<const float4*>(
-                    x0 + columns.at(group, j) * G::kWidth + 4 * vector);
+        for (int pass = 0; pass < B::kPasses; ++pass) {
+            const int run = warp + pass * B::kWarps;
+            if constexpr (Paired) {
+                // The lanes have read the run before.
+                __syncwarp();
+                stage(run);
+            }
+            const float* const x0 = inputs + run * 32 * kQ8Values;
 #pragma unroll
-                for (int r = 0; r < G::kDownQ8Rows; ++r) { acc[r][j] = dot4(w[r], x, acc[r][j]); }
+            for (int m = 0; m < 8; ++m) {
+                const int vector = lane + 32 * m;
+                float4 w[B::kRows];
+#pragma unroll
+                for (int r = 0; r < B::kRows; ++r) {
+                    if constexpr (Paired) {
+                        w[r] = decode_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
+                    } else {
+                        w[r] = quads[m][r].values();
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < T; ++j) {
+                    const float4 x = *reinterpret_cast<const float4*>(
+                        x0 + columns.at(group, j) * G::kWidth + 4 * vector);
+#pragma unroll
+                    for (int r = 0; r < B::kRows; ++r) { acc[r][j] = dot4(w[r], x, acc[r][j]); }
+                }
             }
         }
         detail::store_warp_sums(acc, sums[warp], lane);
         __syncthreads();
-        if (threadIdx.x >= G::kDownQ8Rows * T) { continue; }
+        if (threadIdx.x >= B::kRows * T) { continue; }
         const int r = threadIdx.x / T, j = threadIdx.x % T;
         const int row = row0 + r;
         if (row >= rows || !columns.holds(group, j)) { continue; }
         const std::int64_t t = columns.at(group, j);
         float v              = 0.0f;
 #pragma unroll
-        for (int w = 0; w < G::kDownQ8Warps; ++w) { v += sums[w][r][j]; }
+        for (int w = 0; w < B::kWarps; ++w) { v += sums[w][r][j]; }
         v /= kStreams;
         if (row < G::kLowrank) {
             low[t * G::kLowrank + row] = v * sigmoid_approx(v);
@@ -750,12 +784,26 @@ void narrow_products(const NarrowRead& a, int tokens, cudaStream_t stream) {
     } else {
         detail::with_columns(tokens, [&](auto columns) {
             if (a.down_format == NarrowRead::Format::Q8_0) {
-                ninfer::pdl::launch_arch(dim3(div_up(a.rows, G::kDownQ8Rows)),
-                                         dim3(G::kDownQ8Warps * 32), 0, stream,
-                                         hc_down_narrow_q8_kernel<G, decltype(columns)>,
-                                         a.normalized, static_cast<const std::uint8_t*>(a.down),
-                                         static_cast<const std::uint8_t*>(a.inject), a.rows, a.low,
-                                         a.inject_out, columns);
+                const auto launch = [&]<bool Paired>() {
+                    using B = NarrowDownQ8<G, Paired>;
+                    ninfer::pdl::launch_arch(
+                        dim3(div_up(a.rows, B::kRows)), dim3(B::kWarps * 32), 0, stream,
+                        hc_down_narrow_q8_kernel<G, Paired, decltype(columns)>, a.normalized,
+                        static_cast<const std::uint8_t*>(a.down),
+                        static_cast<const std::uint8_t*>(a.inject), a.rows, a.low, a.inject_out,
+                        columns);
+                };
+                // At hidden 5120 pairs took 4 to 34 % less on cards from Volta to Ada, and 9 to
+                // 16 % more on a GTX 1080 Ti for one and eight tokens.
+                if constexpr (G::kHidden == 5120) {
+                    if (current_device_compute_capability() >= 70) {
+                        launch.template operator()<true>();
+                    } else {
+                        launch.template operator()<false>();
+                    }
+                } else {
+                    launch.template operator()<false>();
+                }
             } else {
                 ninfer::pdl::launch_arch(
                     dim3(div_up(a.rows, G::template kDownRows<decltype(columns)>)),

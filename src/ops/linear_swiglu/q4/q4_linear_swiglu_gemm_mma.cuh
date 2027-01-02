@@ -148,12 +148,36 @@ __launch_bounds__(Cfg::THREADS, Cfg::MIN_BLOCKS) void q4_linear_swiglu_mma_split
 
     auto dequant_to_As = [&](int stage, int kt) {
         const int scale_off = ((kt * BK >> 6) & 1) * 2;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        constexpr int ChunksPerRow = Q4RowSplitStorage::kCodeBytesPerGroup / 4;
+        for (int item = tid; item < BM * ChunksPerRow; item += Cfg::THREADS) {
+            const int row     = item / ChunksPerRow;
+            const int chunk   = item - row * ChunksPerRow;
+            const float scale = __half2float(__ushort_as_half(
+                *reinterpret_cast<const std::uint16_t*>(&Sr[stage][row * SB + scale_off])));
+            unsigned unscaled[4];
+            Q4MmaDecodeAtom::decode_eight(
+                *reinterpret_cast<const unsigned*>(&Cr[stage][row * 32 + chunk * 4]), unscaled);
+            unsigned scaled[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 q =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&unscaled[i]));
+                const __nv_bfloat162 v = __floats2bfloat162_rn(q.x * scale, q.y * scale);
+                scaled[i]              = *reinterpret_cast<const unsigned*>(&v);
+            }
+            store_vec(&As[row * BK + gemm_swz64(row, chunk * 8)],
+                      make_int4(static_cast<int>(scaled[0]), static_cast<int>(scaled[1]),
+                                static_cast<int>(scaled[2]), static_cast<int>(scaled[3])));
+        }
+#else
         for (int row = warp; row < BM; row += Cfg::WARPS) {
             const __nv_bfloat162 w = Q4MmaDecodeAtom::decode_pair(
                 Cr[stage], &Sr[stage][row * SB + scale_off], row, lane);
             const int sc = gemm_swz64(row, 2 * lane);
             store_vec(&As[row * BK + sc], w);
         }
+#endif
     };
 
 #pragma unroll
@@ -180,11 +204,17 @@ __launch_bounds__(Cfg::THREADS, Cfg::MIN_BLOCKS) void q4_linear_swiglu_mma_split
                 ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
                             smem_addr(&As[arow * BK + gemm_swz64(arow, ks + a_coloff)]));
             }
-#pragma unroll
-            for (int ni = 0; ni < NT; ++ni) {
-                const int brow = wn * WN + ni * 8 + b_rin;
-                ldmatrix_x2(bf[ni][0], bf[ni][1],
+            if constexpr (NT == 2) {
+                const int brow = wn * WN + ((lane >> 4) << 3) + b_rin;
+                ldmatrix_x4(bf[0][0], bf[0][1], bf[1][0], bf[1][1],
                             smem_addr(&Bs[stage][brow * BK + gemm_swz64(brow, ks + b_koff)]));
+            } else {
+#pragma unroll
+                for (int ni = 0; ni < NT; ++ni) {
+                    const int brow = wn * WN + ni * 8 + b_rin;
+                    ldmatrix_x2(bf[ni][0], bf[ni][1],
+                                smem_addr(&Bs[stage][brow * BK + gemm_swz64(brow, ks + b_koff)]));
+                }
             }
 #pragma unroll
             for (int mi = 0; mi < MT; ++mi) {

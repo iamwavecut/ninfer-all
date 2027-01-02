@@ -92,15 +92,27 @@ struct Q8Run {
         return out;
     }
 
-    // The values rounded to BF16.
+    // The values rounded to BF16. 2^23 + 128 + q in the bits of an FP32 number turns a byte into its
+    // value without an integer conversion, exactly; whole 16-byte vectors store without conflicts.
     __device__ __forceinline__ void store(void* at) const {
-        auto* out = reinterpret_cast<__nv_bfloat162*>(at);
+        auto* out = reinterpret_cast<uint4*>(at);
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const unsigned pair = codes[i / 2] >> (i % 2 * 16);
-            out[i] =
-                __floats2bfloat162_rn(d * static_cast<float>(static_cast<signed char>(pair)),
-                                      d * static_cast<float>(static_cast<signed char>(pair >> 8)));
+        for (int v = 0; v < 4; ++v) {
+            union alignas(16) {
+                uint4 raw;
+                __nv_bfloat162 pair[4];
+            } vec;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned pair   = codes[2 * v + (j >> 1)] >> ((j & 1) * 16);
+                const unsigned biased = pair ^ 0x8080u;
+                const float q0 =
+                    __uint_as_float(__byte_perm(biased, 0x4B000000u, 0x7540u)) - 8388736.0f;
+                const float q1 =
+                    __uint_as_float(__byte_perm(biased, 0x4B000000u, 0x7541u)) - 8388736.0f;
+                vec.pair[j] = __floats2bfloat162_rn(d * q0, d * q1);
+            }
+            out[v] = vec.raw;
         }
     }
 };
@@ -255,14 +267,19 @@ __global__ void __launch_bounds__(256)
 
 // Block (32 rows, 256 of their inputs, 64 tokens): every weight and activation is in flight at
 // once. Its partial sums go to `partial` [rank, tokens, inputs / 256]; the activation adds them in
-// order.
+// order. A row's 16-byte pieces change places by its low three bits, which keeps the banks apart
+// without a pad: 96 rows fit in 48 KiB, so two blocks share an SM of 100 KiB.
 constexpr int kDownRows = 32;
 constexpr int kDownK    = 256;
 constexpr int kDownTile = 64;
 
-constexpr int kDownStride = kDownK * 2 + 16;
+constexpr int kDownStride = kDownK * 2;
 
 constexpr int down_bytes(int tokens) { return (kDownRows + tokens) * kDownStride; }
+
+__device__ __forceinline__ int down_swz_byte(int row, int byte_off) {
+    return ((byte_off >> 4) ^ (row & 7)) << 4;
+}
 
 // The activations: warp pair w >> 1 takes 16 tokens, its two warps 16 rows each.
 template <int Hidden, Format F>
@@ -281,7 +298,7 @@ __global__ void __launch_bounds__(256)
 
     for (int p = threadIdx.x; p < count * (kDownK / 8); p += threads) {
         const int t = p / (kDownK / 8), piece = p % (kDownK / 8);
-        cp_async<16, Cache::cg>(cols + t * kDownStride + piece * 16,
+        cp_async<16, Cache::cg>(cols + t * kDownStride + down_swz_byte(t, piece * 16),
                                 xn + std::int64_t(t0 + t) * kWidth + k0 + piece * 8);
     }
     if constexpr (F != Format::BF16) {
@@ -301,13 +318,22 @@ __global__ void __launch_bounds__(256)
         for (int n = 0; n < 4; ++n) {
             const int p = threadIdx.x + n * threads;
             if (p < kDownRows * kRuns) {
-                runs[n].store(rows + p / kRuns * kDownStride + p % kRuns * 64);
+                const int r = p / kRuns, run_idx = p % kRuns;
+                alignas(16) __nv_bfloat16 tmp[32];
+                runs[n].store(tmp);
+                const auto* src_v = reinterpret_cast<const uint4*>(tmp);
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    *reinterpret_cast<uint4*>(
+                        rows + r * kDownStride + down_swz_byte(r, run_idx * 64 + v * 16)) =
+                        src_v[v];
+                }
             }
         }
     } else {
         for (int p = threadIdx.x; p < kDownRows * (kDownK / 8); p += threads) {
             const int r = p / (kDownK / 8), piece = p % (kDownK / 8);
-            cp_async<16, Cache::cg>(rows + r * kDownStride + piece * 16,
+            cp_async<16, Cache::cg>(rows + r * kDownStride + down_swz_byte(r, piece * 16),
                                     static_cast<const __nv_bfloat16*>(down) +
                                         std::int64_t(r0 + r) * kWidth + k0 + piece * 8);
         }
@@ -315,18 +341,18 @@ __global__ void __launch_bounds__(256)
     cp_commit();
     cp_wait<0>();
     __syncthreads();
-    const unsigned a =
-        smem_addr(rows + ((warp & 1) * 16 + (lane >> 3 & 1) * 8 + (lane & 7)) * kDownStride +
-                  (lane >> 4) * 16);
-    const unsigned b =
-        smem_addr(cols + ((warp >> 1) * 16 + (lane >> 4) * 8 + (lane & 7)) * kDownStride +
-                  (lane >> 3 & 1) * 16);
+    const int a_row      = (warp & 1) * 16 + (lane >> 3 & 1) * 8 + (lane & 7);
+    const int b_row      = (warp >> 1) * 16 + (lane >> 4) * 8 + (lane & 7);
+    const unsigned a_row_base = smem_addr(rows + a_row * kDownStride);
+    const unsigned b_row_base = smem_addr(cols + b_row * kDownStride);
+    const int a_col0     = (lane >> 4) * 16;
+    const int b_col0     = (lane >> 3 & 1) * 16;
     float acc[2][4] = {};
 #pragma unroll 4
     for (int k = 0; k < kDownK; k += 16) {
         unsigned a0, a1, a2, a3, b0, b1, b2, b3;
-        ldmatrix_x4(a0, a1, a2, a3, a + 2 * k);
-        ldmatrix_x4(b0, b1, b2, b3, b + 2 * k);
+        ldmatrix_x4(a0, a1, a2, a3, a_row_base + down_swz_byte(a_row, 2 * k + a_col0));
+        ldmatrix_x4(b0, b1, b2, b3, b_row_base + down_swz_byte(b_row, 2 * k + b_col0));
         mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b0, b1);
         mma_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b2, b3);
     }
