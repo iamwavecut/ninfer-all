@@ -45,6 +45,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | GTX 1080, 8 GB | Linux | Neutrino-2 | code, tool calls and an image at 130 W with DSpark | [GTX 1080](#neutrino-2-on-a-gtx-1080) |
 | P102-100 | Ubuntu 24.04 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS Uncensored | decode on a Xeon E5-2680 v2 host | [P102-100](#p102-100-qwen4-35b-a3b) |
 | RTX 3090, 24 GB, two | not given | Mistral 5 Flash 422B-A24B | IQ3_XXS with host experts and MXFP4 with disk experts | [Two RTX 3090 cards](#mistral-5-flash-on-two-rtx-3090-cards) |
+| RTX 4090 D, 48 GB (modified) | not given | Mistral 5 Nano Preview MXFP4 | experts in host memory, prompts of 32K to 512K tokens, two and three conversations at once, beside llama.cpp and a Basalt machine | [RTX 4090 D: Mistral 5 Nano](#rtx-4090-d-48-gb-mistral-5-nano) |
 | RTX 4090, 24 GB | Windows 11 | Mistral 5 Nano OrbitQuant STQ 3-bit | 1,598 messages with and without images, a 32-item suite and retrieval at 480K | [RTX 4090 with DDR4](#mistral-5-nano-on-an-rtx-4090-with-ddr4) |
 
 ## GPU calibration under load
@@ -1445,6 +1446,31 @@ the same 32 items passed again with a 262K window and FP8 KV. The suite generate
 differed, so these rates do not measure decode speed on a fixed workload.
 The reporter also stopped the server through `llama-swap`. Its `cmdStop` sent an authenticated
 `POST /shutdown`. The server returned HTTP 202, wrote `prefix.bin` and exited in 5.34 s.
+
+## RTX 4090 D 48 GB: Mistral 5 Nano
+
+An author on the Chinese forum lcz.me [compared three home machines](https://lcz.me/topic/4061)
+on December 22, 2026. The RTX 4090 D with 48 GB sat beside a Xeon E5-2666 v3 and 62 GB of RAM. It ran NInfer-all
+[2026-12-20.10](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-20.10) with the MXFP4 artifact:
+
+```text
+--expert-residency host --expert-cache-mib auto --fast-prefill --spec mtp --draft-tokens 2
+--vision --vision-residency resident --max-context 524288 --max-concurrency 3
+```
+
+The expert cache took 32,820 MiB, and the FP8 KV pool held 1,572,864 tokens. Each request streamed
+128 tokens at temperature 0 with low reasoning effort.
+
+| Measurement | Result |
+|---|---:|
+| Prefill, prompts of 32K to 512K tokens | 7,499–9,213 tok/s |
+| Decode at 128K / 512K | 178.5 / 126.4 tok/s |
+| Two requests of 128K tokens at once | 31.39 s for both, decode 157.7 and 162.2 tok/s |
+| Requests of 256K, 128K and 128K tokens at once | 62.76 s for all three, decode 163.5, 242.7 and 183.8 tok/s |
+
+On the same machine the author measured prefill 4 to 7.3 times as fast as llama.cpp's. The three
+requests took 8.23 times as long there, and 3.10 times as long in Basalt 0.9.0 on an
+RTX 5070 Ti with 16 GB in another machine.
 
 ## RTX 3080 20 GB: Muse Glimmer with a shared sealed KV pool
 
