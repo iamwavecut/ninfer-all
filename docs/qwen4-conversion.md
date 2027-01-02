@@ -119,6 +119,29 @@ alesha-pro's refusal directions for this model convert to
 [an adapter that each request switches](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#a-control-vector-that-projects)
 and to a LoRA that merges during conversion.
 
+The model mixes Chinese and English words into answers in other languages. LPFchan's
+[Multilingual Fix](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (Apache-2.0),
+made for Qwen4-35B-A3B, changes the output head alone and
+[merges during a conversion from the safetensors](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#merge-a-lora-adapter):
+`--source lora=` with its `peft` folder. With `qwen3_8_flash_next` it removed most of the Chinese and
+few of the English words, and it costs perplexity (RTX 5000 Ada, 2027-01-02, temperature 0.7, top-p
+0.95, top-k 20, half of the answers with low reasoning):
+
+| | Without | With the fix |
+|---|---:|---:|
+| Answers with a foreign script: Russian, 48 | 7 | 0 |
+| Korean, 24 | 10 | 0 |
+| German, Japanese, Arabic and English, 96 | 7 | 4 |
+| Russian answers with stray Latin words, 48 | 20 | 14 |
+| Right answers, 100 GSM8K problems | 93 | 93 |
+| Perplexity, `ninfer-ppl-1m-v1 --quick` | 4.398 | 4.477 |
+| Its Chinese part | 4.972 | 5.203 |
+
+[`banned_scripts`](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#banned-scripts)
+with `["Han"]` keeps Chinese characters out with any artifact. On IQ4_XS the same Russian and Korean
+prompts gave them in 4 of 48 and 14 of 24 answers without the field and in none with it. It leaves
+the stray English words, and it is no use for Japanese.
+
 ### Agnes-3.1-Pro
 
 [Agnes-3.1-Pro](https://huggingface.co/Agnes-AI/Agnes-3.1-Pro) (Qwen Community License 1.0) has the
