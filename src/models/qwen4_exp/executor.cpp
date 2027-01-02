@@ -6297,6 +6297,16 @@ struct Executor::Impl {
 
     void allocate_misses() {
         std::vector<MissLayer> out;
+        std::vector<std::pair<RpbhInput, std::shared_ptr<const ops::StqCpuBasis>>> stq_bases;
+        const auto get_stq_basis =
+            [&](const RpbhInput& basis, int k) -> std::shared_ptr<const ops::StqCpuBasis> {
+            for (const auto& [key, ptr] : stq_bases) {
+                if (key == basis) { return ptr; }
+            }
+            auto created = std::make_shared<ops::StqCpuBasis>(basis, k);
+            stq_bases.emplace_back(basis, created);
+            return created;
+        };
         const auto expert = expert_layers();
         for (std::size_t i = 0; i < expert.size(); ++i) {
             const auto& [plan, moe] = expert[i];
@@ -6352,6 +6362,35 @@ struct Executor::Impl {
                                       cudaMemcpyDeviceToHost));
                 layer.rotation_block = plan->moe.rotation_block;
             }
+            if (const auto& stq = plan->moe.stq) {
+                const int hidden = int(config.hidden_size);
+                const int width  = int(config.moe_intermediate_size);
+                const auto& gu   = stq->gate_up_bank;
+                const auto& dn   = stq->down_bank;
+                bool supported   = gu.formats.size() == layer.experts &&
+                                   dn.formats.size() == layer.experts &&
+                                   gu.norms.size() == layer.experts &&
+                                   dn.norms.size() == layer.experts;
+                for (std::size_t e = 0; supported && e < layer.experts; ++e) {
+                    supported = ops::stq_cpu_supported(gu.formats[e], hidden, stq->weights.input) &&
+                                ops::stq_cpu_supported(dn.formats[e], width, stq->weights.middle);
+                }
+                if (supported) {
+                    RankBinding bind(device, plan->rank);
+                    layer.stq.input_basis  = get_stq_basis(stq->weights.input, hidden);
+                    layer.stq.middle_basis = get_stq_basis(stq->weights.middle, width);
+                    layer.stq.gate_up.reserve(layer.experts);
+                    layer.stq.down.reserve(layer.experts);
+                    for (std::size_t e = 0; e < layer.experts; ++e) {
+                        layer.stq.gate_up.push_back(
+                            {gu.formats[e], gu.norms[e],
+                             ops::stq_expert_factor(gu.formats[e], hidden, stq->weights.input)});
+                        layer.stq.down.push_back(
+                            {dn.formats[e], dn.norms[e],
+                             ops::stq_expert_factor(dn.formats[e], width, stq->weights.middle)});
+                    }
+                }
+            }
             layer.gate_table = static_cast<const void* const*>(plan->moe.gate.table_p());
             // The text layers' slots follow their misses; the MTP block's keep the cache's own
             // policy. The disk stream's slots, the MTP block's own included, take every miss they
@@ -6375,12 +6414,6 @@ struct Executor::Impl {
         MissOptions miss;
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
-        // The GPU copies every missing STQ expert.
-        if (std::any_of(layers.begin(), layers.end(),
-                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; })) {
-            miss.cpu_balance = false;
-            miss.cpu_share   = 0.0;
-        }
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
         miss.staging_bytes  = staging_bytes();
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;

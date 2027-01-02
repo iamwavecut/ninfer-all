@@ -42,6 +42,7 @@
 #include "models/qwen4_exp/expert_location.h"
 #include "models/qwen4_exp/expert_maps.h"
 #include "ninfer/ops/moe_experts.h"
+#include "ops/moe_experts/stq_expert_cpu.h"
 
 #include <array>
 #include <chrono>
@@ -100,6 +101,20 @@ struct MissLayer {
     // before s_down (ops::moe_latent_gguf_add_products).
     std::int32_t latent_width = 0;
     std::vector<float> latent_scales;
+    // OrbitQuant STQ experts: per-expert formats, norm byte offsets, and host input/middle bases.
+    // Empty when the layer is not STQ or its bases are unsupported on the CPU (e.g. a codebook).
+    struct Stq {
+        struct Expert {
+            QType format        = QType::STQ2_ROW_BF16;
+            std::uint64_t norms = 0;    // byte offset from tiles to BF16 row norms
+            float factor        = 0.0F; // ops::stq_expert_factor
+        };
+        std::vector<Expert> gate_up; // [experts], rows = 2 * width (gate then up)
+        std::vector<Expert> down;    // [experts], rows = hidden
+        std::shared_ptr<const ops::StqCpuBasis> input_basis;
+        std::shared_ptr<const ops::StqCpuBasis> middle_basis;
+    };
+    Stq stq;
 };
 
 // The widest narrow call: ops::moe_experts_gguf takes the vector products up to this width; past

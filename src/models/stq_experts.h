@@ -105,6 +105,7 @@ struct StqBank {
 
 // What the calls of such a layer read beside the tables of its experts (ops::StqMoeWeights).
 struct StqExpertPlan {
+    StqBank gate_up_bank, down_bank;
     ops::StqExpertWidths gate_up, down;
     DeviceBuffer gate_up_norms, down_norms;
     std::array<Weight, 3> shared; // gate, up, down

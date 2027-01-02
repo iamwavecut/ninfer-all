@@ -102,8 +102,8 @@ void StqExperts::down_rows(const Call& call, const __nv_bfloat16* middle, float*
 
 StqExpertPlan::StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_bank,
                              const RpbhInput& input, const RpbhInput& middle)
-    : gate_up(gate_up_bank.formats), down(down_bank.formats),
-      gate_up_norms(gate_up_bank.norms.size() * sizeof(std::uint64_t)),
+    : gate_up_bank(gate_up_bank), down_bank(down_bank), gate_up(gate_up_bank.formats),
+      down(down_bank.formats), gate_up_norms(gate_up_bank.norms.size() * sizeof(std::uint64_t)),
       down_norms(down_bank.norms.size() * sizeof(std::uint64_t)) {
     static_assert(sizeof(std::uint64_t) == sizeof(void*));
     gate_up_norms.copy_from_host(gate_up_bank.norms.data(), gate_up_norms.bytes);
