@@ -1,5 +1,6 @@
 // LoRA adapter and control vector loading (frontend/steering.h) against a small hybrid model
 // geometry. The GGUF files are written here byte for byte in llama.cpp's layouts.
+#include "models/direction.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/frontend/steering.h"
 #include "runtime/engine/model_instance.h"
@@ -560,6 +561,68 @@ int main() {
                                          false, other);
             },
             "at most", "more adapters than the Engine loads were accepted");
+    }
+
+    // Direction adapters of the own-family models: one to four orthonormal directions at a site, and
+    // each file only for the model it names.
+    {
+        constexpr unsigned kWidth = 2048;
+        const auto direction      = [&](const std::string& name, const std::string& architecture,
+                                   const std::vector<unsigned>& ranks, float overlap = 0) {
+            Gguf gguf;
+            gguf.values = {{"general.architecture", architecture},
+                           {"general.type", std::string("adapter")},
+                           {"adapter.type", std::string("ninfer.direction")}};
+            for (unsigned layer = 0; layer < ranks.size(); ++layer) {
+                const unsigned rank = ranks[layer];
+                std::vector<float> basis(std::size_t(kWidth) * rank), strength;
+                for (unsigned j = 0; j < rank; ++j) {
+                    basis[std::size_t(j) * rank + j] = 1;
+                    strength.push_back(0.5F + float(j));
+                }
+                if (rank > 1) { basis[1] = overlap; }
+                const std::string site = "blk." + std::to_string(layer) + ".ffn_output";
+                gguf.tensors.push_back(f32(site + ".basis", {rank, kWidth}, basis));
+                gguf.tensors.push_back(f32(site + ".strength", {rank}, strength));
+            }
+            return write(dir, name, gguf);
+        };
+        namespace m           = ninfer::models;
+        const auto directions = [](const std::filesystem::path& path, m::DirectionModel edited,
+                                   unsigned layers) {
+            q::Steering other;
+            return m::load_directions(edited, kWidth, layers, {{.path = path.string()}}, other);
+        };
+        constexpr auto kAgnes = m::DirectionModel::Agnes31Flash;
+        const auto agnes      = direction("agnes", "agnes_31_flash", {1, 2, 3, 4});
+        const auto plan       = directions(agnes, kAgnes, 48);
+        int first             = 0;
+        for (int rank = 1; rank <= 4; ++rank) {
+            const auto& sites = plan->layers.at(std::size_t(rank - 1));
+            failures += check(sites[0].count == 0 && sites[1].first == first &&
+                                  sites[1].count == rank,
+                              "a direction site lost its rank");
+            for (int j = 0; j < rank; ++j) {
+                const auto at = std::size_t(first + j);
+                failures += check(plan->factors.at(at) == 0.5F + float(j) &&
+                                      plan->basis.at(at * kWidth + std::size_t(j)) == 1,
+                                  "a direction lost its strength or its values");
+            }
+            first += rank;
+        }
+        failures += check(plan->layers.size() == 48 && plan->layers[4][1].count == 0,
+                          "a layer without a site was edited");
+        failures += expect_rejected(
+            [&] { (void)directions(agnes, m::DirectionModel::Qwen4_35B, 40); },
+            "expected a direction adapter for qwen4_35b", "another model's adapter was accepted");
+        failures += expect_rejected([&] { (void)directions(agnes, kAgnes, 40); }, "geometry",
+                                    "an adapter was accepted for another geometry");
+        failures += expect_rejected(
+            [&] { (void)directions(direction("five", "agnes_31_flash", {5}), kAgnes, 48); },
+            "rank 1 to 4", "five directions at a site were accepted");
+        failures += expect_rejected(
+            [&] { (void)directions(direction("skew", "agnes_31_flash", {2}, 0.5F), kAgnes, 48); },
+            "orthonormal", "directions that overlap were accepted");
     }
 
     // Engine options: the adapter count and a layer range without vectors.

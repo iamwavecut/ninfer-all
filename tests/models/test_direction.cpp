@@ -6,6 +6,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -14,15 +15,16 @@ namespace {
 // Non-orthogonal adapters share an output. Compute each dot independently in FP64 on
 // the represented input, then check every element and the unedited lane.
 template <class T>
-void check(int width) {
+void check(int width, std::vector<int> owners) {
+    const int directions = int(owners.size());
     models::DirectionPlan plan;
     plan.width    = width;
     plan.adapters = 2;
     plan.layers.resize(1);
-    plan.layers[0][0] = {0, 4};
-    plan.factors      = {1.5F, 1.5F, 0.75F, 0.75F};
-    plan.owners       = {0, 0, 1, 1};
-    for (int j = 0; j < 4; ++j) {
+    plan.layers[0][0] = {0, directions};
+    plan.owners       = std::move(owners);
+    for (int j = 0; j < directions; ++j) {
+        plan.factors.push_back(plan.owners[j] == 0 ? 1.5F : 0.75F);
         for (int i = 0; i < width; ++i) {
             plan.basis.push_back(
                 float(std::sin(i * (.015 + .002 * j) + j) / std::sqrt(width / 2.0)));
@@ -53,7 +55,7 @@ void check(int width) {
             int slot = single ? 2 : slots[row];
             std::vector<double> expected(width);
             for (int i = 0; i < width; ++i) { expected[i] = float(input[row * width + i]); }
-            for (int d = 0; d < 4; ++d) {
+            for (int d = 0; d < directions; ++d) {
                 double dot = 0;
                 for (int i = 0; i < width; ++i) {
                     dot += double(plan.basis[d * width + i]) * float(input[row * width + i]);
@@ -79,8 +81,10 @@ void check(int width) {
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { return 77; }
-    check<__nv_bfloat16>(2048);
-    for (int width : {2048, 2304, 5120}) { check<float>(width); }
+    for (const auto& owners : {std::vector{0, 0, 1, 1}, std::vector{0, 0, 0, 0, 1, 1, 1, 1}}) {
+        check<__nv_bfloat16>(2048, owners);
+        for (int width : {2048, 2304, 5120}) { check<float>(width, owners); }
+    }
     std::cout << "ok\n";
     return 0;
 }

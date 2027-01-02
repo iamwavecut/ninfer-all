@@ -589,10 +589,14 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     auto steering        = std::make_shared<models::qwen3_5::Steering>();
     const auto& geometry = model->config();
     if (!options.lora_adapters.empty() && (geometry.dense() || geometry.num_experts != 256)) {
-        throw std::invalid_argument("Qwen4 direction adapters require Qwen4-35B-A3B");
+        throw std::invalid_argument("Qwen4 direction adapters require Qwen4-35B-A3B "
+                                    "or Agnes-3.1-Flash");
     }
+    // Agnes-3.1-Flash is Qwen4-35B-A3B with 48 blocks.
+    const auto edited = geometry.num_hidden_layers == 48 ? models::DirectionModel::Agnes31Flash
+                                                         : models::DirectionModel::Qwen4_35B;
     auto directions =
-        models::load_directions(models::DirectionModel::Qwen4_35B, geometry.hidden_size,
+        models::load_directions(edited, geometry.hidden_size,
                                 geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4ExpInstance>(Qwen4ExpInstance{

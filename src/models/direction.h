@@ -14,8 +14,11 @@ namespace qwen3_5 {
 struct Steering;
 }
 
-enum class DirectionModel { Qwen4_35B, Inkling2Mini, DeepSeek1214 };
+enum class DirectionModel { Qwen4_35B, Agnes31Flash, Inkling2Mini, DeepSeek1214 };
 enum class DirectionSite { Attention, FeedForward };
+
+// The most directions one adapter removes at a site (read_lora_file refuses more).
+inline constexpr int kMaximumDirectionRank = 4;
 
 struct DirectionPlan {
     struct Range {
