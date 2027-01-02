@@ -478,6 +478,31 @@ void split() {
     std::size_t probes = 0;
     for (int call = 0; call < 9; ++call) { probes += slow_cpu.cpu_count(pairs, 2.0); }
     require(probes == 1, "the CPU is probed once in nine calls: " + std::to_string(probes));
+    // While the times leave it out, each probe comes after twice as many calls, up to 128.
+    while (slow_cpu.cpu_count(pairs, 2.0) == 0) {}
+    for (const int calls : {32, 64, 128, 128}) {
+        int waited = 0;
+        while (waited < 1000 && slow_cpu.cpu_count(pairs, 2.0) == 0) { ++waited; }
+        require(waited == calls, "the next probe follows " + std::to_string(calls) + " calls: " +
+                                     std::to_string(waited));
+    }
+    // A rare probe's time counts for the calls since the one before it: a side that became the faster
+    // one takes its share about as soon as with a probe every eight calls (3,000 calls).
+    {
+        ExpertSplit changed;
+        const std::vector<int> few(3, 1);
+        int shared = -1, running = 0; // calls in a row with a share, which a probe alone never makes two
+        for (int call = 0; call < 24000 && shared < 0; ++call) {
+            const double cpu_us = call < 4000 ? 900.0 : 22.0; // a megabyte
+            const auto count    = changed.cpu_count(few, 0.6);
+            if (count > 0) { changed.computed(0.6 * double(count), 20 + cpu_us * 0.6 * double(count)); }
+            changed.copied(0.6 * double(3 - count), 10 + 20.0 * 0.6 * double(3 - count));
+            running = count > 0 ? running + 1 : 0;
+            if (call >= 4000 && running > 1) { shared = call - 4000; }
+        }
+        require(shared >= 0 && shared < 6000,
+                "a CPU that became faster has its share after " + std::to_string(shared) + " calls");
+    }
     require(ExpertSplit::cpu_work(2.0, 5) > ExpertSplit::cpu_work(2.0, 1), "more pairs, more work");
     // A wide call's first experts (more pairs than the CPU takes) stay on the GPU whatever the
     // times; the CPU's share comes from the rest.
@@ -488,6 +513,33 @@ void split() {
                     std::to_string(share));
     }
     require(slow_copies.cpu_count(pairs, 2.0, 4) >= 5, "the faster CPU takes nearly all the rest");
+    // The CPU's input stops once the times have left the CPU out for eight calls, and comes for its
+    // probe. A call without it runs on the GPU, and its times bring the input back.
+    const auto inputs = [&](ExpertSplit& split, int calls) {
+        int sent = 0;
+        std::size_t computed = 0;
+        for (int call = 0; call < calls; ++call) {
+            const bool input = split.input_wanted();
+            sent += int(input);
+            computed += split.cpu_count(pairs, 2.0, 0, input);
+        }
+        return std::pair{sent, computed};
+    };
+    require(inputs(slow_copies, 20).first == 20, "a CPU that takes a share has every input");
+    (void)inputs(slow_cpu, 9);
+    const auto [sent, computed] = inputs(slow_cpu, 10 * 129);
+    require(sent == 10 && computed == 10,
+            "a CPU left out has the input of its probes: " + std::to_string(sent) + " inputs, " +
+                std::to_string(computed) + " experts");
+    for (int i = 0; i < 400; ++i) {
+        slow_cpu.copied(10.0, 10000.0);
+        slow_cpu.computed(10.0, 500.0);
+    }
+    const bool wanted = slow_cpu.input_wanted();
+    const auto first  = slow_cpu.cpu_count(pairs, 2.0, 0, wanted);
+    require((wanted || first == 0) && slow_cpu.input_wanted() &&
+                slow_cpu.cpu_count(pairs, 2.0, 0, true) >= 8,
+            "a CPU that became the faster side has its input from the next call on");
 }
 
 void pool() {

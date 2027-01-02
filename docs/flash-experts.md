@@ -516,21 +516,23 @@ experts from the bytes read from the file. Wider calls run every expert on the G
 row-scaled FP8 experts. This also applies to Qwen4-35B-A3B and Edge0. `--expert-dma-share`,
 `--expert-cpu-threads` and `--expert-route-bias` act on those narrow calls as with host experts.
 
-With GGUF host experts, CPU threads compute part of a call's missing experts from their stored
-blocks while the GPU copies and runs the rest (`--expert-dma-share auto`, the default, or a fixed
-share below `1`); the GPU then adds the CPU's products into the same fixed-point sum as its own.
-The CPU reproduces the vector kernel, which rounds each 32 activations' q8_1 scale to binary16
-where the matrix kernel keeps it in FP32 and sums in another order, so it takes only experts that
-the GPU would run on the vector kernel in every placement: in a call of up to eight tokens (a
-decode step, one request's verification) any missing expert, and in a call of 9 to 64 tokens (a
-round of several requests' verifications, a short prompt chunk) those with at most eight pairs,
-which `ops::moe_experts_gguf` runs on the vector kernel there while the others take the matrix
-kernel. Wider calls (prompt chunks) run every expert on the GPU with the matrix kernel. A call's
-result therefore does not depend on where its experts reside. A fixed share gives the CPU the
-experts with the fewest pairs. `auto` gives each call the split whose copies and CPU products end
+With GGUF or STQ host experts, CPU threads compute part of a call's missing experts from their
+stored rows while the GPU copies and runs the rest (`--expert-dma-share auto`, the default, or a
+fixed share below `1`); the GPU then adds the CPU's products into the same fixed-point sum as its
+own. Of GGUF experts the CPU reproduces the vector kernel, which rounds each 32 activations' q8_1
+scale to binary16 where the matrix kernel keeps it in FP32 and sums in another order, so it takes
+only experts that the GPU would run on the vector kernel in every placement: in a call of up to
+eight tokens (a decode step, one request's verification) any missing expert, and in a call of 9 to
+64 tokens (a round of several requests' verifications, a short prompt chunk) those with at most
+eight pairs, which `ops::moe_experts_gguf` runs on the vector kernel there while the others take the
+matrix kernel. STQ rows are integer sums, the same bits in every kernel, and the CPU takes them in
+the same calls. Wider calls (prompt chunks) run every expert on the GPU. A call's result therefore
+does not depend on where its experts reside. A fixed share gives the CPU the experts with the fewest
+pairs. `auto` gives each call the split whose copies and CPU products end
 soonest by two straight lines fitted to earlier calls' copy and CPU times (a sample counts at most
 four times or a quarter of its line's value); a side left unused for eight calls takes one expert,
-so both lines follow the machine.
+so both lines follow the machine. While it stays out, each such probe comes after twice as many
+calls as the one before, up to 128, and its time counts for the calls it stands for.
 
 The vector kernel computes a few-pair expert's products more slowly than the matrix kernel, so the
 division costs cached and device experts some speed. On an RTX A6000 (two Xeon E5-2699 v4 sockets

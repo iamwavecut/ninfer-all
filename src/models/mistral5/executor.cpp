@@ -2189,33 +2189,18 @@ struct Core : Products {
     }
 
     // What the CPU needs of the STQ experts of rank r's delivery, by bank.
-    std::vector<CpuExperts::StqBank> cpu_stq(std::size_t r) const {
-        std::vector<CpuExperts::StqBank> out(model.stq.size());
-        // The banks of one input basis share its tables in host memory.
-        std::vector<std::pair<RpbhInput, std::shared_ptr<const ops::StqCpuBasis>>> held;
-        const auto host = [&](const RpbhInput& basis, int k) {
-            auto found = std::ranges::find(held, basis, [](const auto& b) { return b.first; });
-            if (found == held.end()) {
-                held.emplace_back(basis, std::make_shared<ops::StqCpuBasis>(basis, k));
-                found = held.end() - 1;
-            }
-            return found->second;
-        };
+    std::vector<StqCpuExperts> cpu_stq(std::size_t r) const {
+        std::vector<StqCpuExperts> out(model.stq.size());
+        StqCpuBases bases;
         const auto [first, last] = served(r);
         for (std::size_t b = 0; b < out.size(); ++b) {
             if (model.stq[b].up_basis.empty()) { continue; }
-            const RpbhInput &up = model.stq[b].up_basis[r], &down = model.stq[b].down_basis[r];
-            const auto &w1 = model.banks[b].gate_up_formats, &w2 = model.banks[b].down_formats;
-            if (!ops::stq_cpu_supported(w1.front(), latent, up) ||
-                !ops::stq_cpu_supported(w2.front(), width, down)) {
-                continue;
-            }
-            out[b].up_basis   = host(up, latent);
-            out[b].down_basis = host(down, width);
-            for (std::uint32_t e = first; e < last; ++e) {
-                out[b].up.push_back({w1[e], ops::stq_expert_factor(w1[e], latent, up)});
-                out[b].down.push_back({w2[e], ops::stq_expert_factor(w2[e], width, down)});
-            }
+            const auto own = [&](const std::vector<QType>& formats) {
+                return std::span(formats).subspan(first, last - first);
+            };
+            out[b] = bases.experts(own(model.banks[b].gate_up_formats),
+                                   own(model.banks[b].down_formats), model.stq[b].up_basis[r],
+                                   model.stq[b].down_basis[r], latent, width);
         }
         return out;
     }

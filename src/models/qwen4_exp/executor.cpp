@@ -3329,7 +3329,7 @@ struct Executor::Impl {
             plan.moe.up   = make_empty_table(plan.moe.gate);
             plan.moe.down = make_stq_table(model, lw.moe.down, lw.moe.located_down, pinned, down);
             const auto stq = std::make_shared<StqExpertPlan>(
-                gate_up, down, model.rpbh_input(*lw.moe.input_basis, rank),
+                std::move(gate_up), std::move(down), model.rpbh_input(*lw.moe.input_basis, rank),
                 model.rpbh_input(*lw.moe.middle_basis, rank));
             plan.moe.stq             = stq;
             plan.moe.device_resident = !pinned;
@@ -6297,6 +6297,12 @@ struct Executor::Impl {
 
     void allocate_misses() {
         std::vector<MissLayer> out;
+        MissOptions miss;
+        miss.cpu_balance =
+            !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
+        miss.cpu_share =
+            miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
+        StqCpuBases cpu_bases;
         const auto expert = expert_layers();
         for (std::size_t i = 0; i < expert.size(); ++i) {
             const auto& [plan, moe] = expert[i];
@@ -6352,6 +6358,16 @@ struct Executor::Impl {
                                       cudaMemcpyDeviceToHost));
                 layer.rotation_block = plan->moe.rotation_block;
             }
+            if (const auto& stq = plan->moe.stq;
+                stq != nullptr && (miss.cpu_balance || miss.cpu_share > 0)) {
+                RankBinding bind(device, plan->rank);
+                layer.stq = cpu_bases.experts(stq->gate_up_bank.formats, stq->down_bank.formats,
+                                              stq->weights.input, stq->weights.middle,
+                                              int(config.hidden_size),
+                                              int(config.moe_intermediate_size));
+                layer.stq_gate_up_norms = stq->gate_up_bank.norms;
+                layer.stq_down_norms    = stq->down_bank.norms;
+            }
             layer.gate_table = static_cast<const void* const*>(plan->moe.gate.table_p());
             // The text layers' slots follow their misses; the MTP block's keep the cache's own
             // policy. The disk stream's slots, the MTP block's own included, take every miss they
@@ -6372,15 +6388,6 @@ struct Executor::Impl {
         // (half the free memory could not hold one) has every verification and prompt chunk take
         // the misses, the tail skip included: their rounds bring the missing experts to the
         // device, as a pool would.
-        MissOptions miss;
-        miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
-        miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
-        // The GPU copies every missing STQ expert.
-        if (std::any_of(layers.begin(), layers.end(),
-                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; })) {
-            miss.cpu_balance = false;
-            miss.cpu_share   = 0.0;
-        }
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
         miss.staging_bytes  = staging_bytes();
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;

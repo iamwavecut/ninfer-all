@@ -15,6 +15,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 #include "largest_error.h"
+#include "miss_products.h"
 
 #include <cuda_runtime.h>
 
@@ -136,11 +137,11 @@ void products(DeviceContext& device, int tokens) {
     misses.await(0, device.stream);
     device.synchronize();
     misses.raise_failure();
-    require(*call.count == kTop * tokens,
-            label + ": the CPU computes every pair, " + std::to_string(*call.count) + " of them");
+    require(ninfer::test::product_count(call) == kTop * tokens,
+            label + ": the CPU computes every pair, " + std::to_string(ninfer::test::product_count(call)) + " of them");
     std::vector<int> seen(routed.size(), 0);
     double worst = 0.0;
-    for (std::int32_t i = 0; i < *call.count; ++i) {
+    for (std::int32_t i = 0; i < ninfer::test::product_count(call); ++i) {
         const std::int32_t pair = call.pairs[i];
         require(pair >= 0 && pair < kTop * tokens && seen[std::size_t(pair)]++ == 0,
                 label + ": a product names a pair of its own");

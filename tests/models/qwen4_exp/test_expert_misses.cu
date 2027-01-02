@@ -41,6 +41,7 @@
 // calls of both kinds follow one another on one service, eager and replayed.
 
 #include "expert_map_file.h"
+#include "miss_products.h"
 #include "models/qwen4_exp/expert_demand.h"
 #include "models/qwen4_exp/expert_misses.h"
 #include "models/qwen4_exp/expert_stream.h"
@@ -245,7 +246,7 @@ void check_served(const Fixture& f, const ExpertMisses::Call& call, const MissSt
         on_gpu += id != -1;
     }
     expect(on_gpu == staged * std::uint64_t(tokens), label + ": the second stage takes the GPU's share");
-    expect(*call.count == std::int32_t(computed) * tokens,
+    expect(ninfer::test::product_count(call) == std::int32_t(computed) * tokens,
            label + ": one CPU product a computed pair");
     f.misses->raise_failure();
 }
@@ -354,8 +355,8 @@ void rotated_products(DeviceContext& device, cudaStream_t stream) {
         f.misses->await(0, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
-    expect(*call.count == kTop / 2, label + ": the CPU computed its share");
-    for (std::int32_t i = 0; i < *call.count; ++i) {
+    expect(ninfer::test::product_count(call) == kTop / 2, label + ": the CPU computed its share");
+    for (std::int32_t i = 0; i < ninfer::test::product_count(call); ++i) {
         double error = 0.0, norm = 0.0;
         for (std::size_t r = 0; r < expected.size(); ++r) {
             const double d = call.products[std::size_t(i) * expected.size() + r] - expected[r];
@@ -690,7 +691,7 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
                           cudaMemcpyDeviceToHost));
     // The CPU's pairs: those of its experts, each listed once beside its product.
     std::array<bool, kExperts> on_cpu{};
-    expect(computed == (cpu_experts == 0 ? 0 : *call.count), label + ": the products' count");
+    expect(computed == (cpu_experts == 0 ? 0 : ninfer::test::product_count(call)), label + ": the products' count");
     for (std::int32_t i = 0; i < computed; ++i) {
         const std::int32_t p = call.pairs[i];
         expect(p >= 0 && p < kTop * tokens, label + ": a product names a pair");

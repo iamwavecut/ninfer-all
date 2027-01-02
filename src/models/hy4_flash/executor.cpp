@@ -1130,8 +1130,7 @@ struct Executor::Impl {
     // take what memory the devices have left.
     void plan_delivery() {
         std::vector<CpuExpertLayer> cpu_layers;
-        // The layers of one input basis share its tables in host memory.
-        std::vector<std::pair<RpbhInput, std::shared_ptr<const ops::StqCpuBasis>>> cpu_bases;
+        StqCpuBases cpu_bases;
         const int lat = int(cfg.expert_latent_size), width = int(cfg.moe_intermediate);
         for (const auto& bank : model.expert_banks()) {
             cpu_layers.push_back({bank.gate_up_type, bank.down_type,
@@ -1140,21 +1139,9 @@ struct Executor::Impl {
                                   std::int64_t(bank.up_row_bytes)});
             if (!is_stq(bank.gate_up_type)) { continue; }
             const PreparedLayer& pl = layers[cfg.dense_layers + cpu_layers.size() - 1];
-            const RpbhInput& basis  = pl.down_basis.front();
-            if (!ops::stq_cpu_supported(bank.down_type, width, basis)) { continue; }
-            auto found = std::ranges::find(cpu_bases, basis, [](const auto& b) { return b.first; });
-            if (found == cpu_bases.end()) {
-                cpu_bases.emplace_back(basis, std::make_shared<ops::StqCpuBasis>(basis, width));
-                found = cpu_bases.end() - 1;
-            }
-            CpuExpertLayer& cpu = cpu_layers.back();
-            cpu.down_basis      = found->second;
-            for (std::size_t e = 0; e < bank.down_formats.size(); ++e) {
-                const QType up = bank.gate_up_formats[e], down = bank.down_formats[e];
-                cpu.stq_gate_up.push_back(
-                    {up, ops::stq_expert_factor(up, lat, pl.gate_up_basis.front())});
-                cpu.stq_down.push_back({down, ops::stq_expert_factor(down, width, basis)});
-            }
+            cpu_layers.back().stq =
+                cpu_bases.experts(bank.gate_up_formats, bank.down_formats, pl.gate_up_basis.front(),
+                                  pl.down_basis.front(), lat, width);
         }
         const std::size_t ranks = device.size();
         if (ranks > 1) { size_expert_ranges(); }
@@ -1180,7 +1167,7 @@ struct Executor::Impl {
             const auto [first, last]        = expert_range(r);
             std::vector<CpuExpertLayer> own = cpu_layers;
             for (CpuExpertLayer& layer : own) {
-                for (auto* rows : {&layer.stq_gate_up, &layer.stq_down}) {
+                for (auto* rows : {&layer.stq.gate_up, &layer.stq.down}) {
                     if (rows->empty()) { continue; }
                     *rows = {rows->begin() + first, rows->begin() + last};
                 }

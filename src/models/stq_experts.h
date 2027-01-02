@@ -105,13 +105,14 @@ struct StqBank {
 
 // What the calls of such a layer read beside the tables of its experts (ops::StqMoeWeights).
 struct StqExpertPlan {
+    StqBank gate_up_bank, down_bank;
     ops::StqExpertWidths gate_up, down;
     DeviceBuffer gate_up_norms, down_norms;
     std::array<Weight, 3> shared; // gate, up, down
     ops::StqMoeWeights weights;
 
     // Builds the tables on the current device.
-    StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_bank, const RpbhInput& input,
+    StqExpertPlan(StqBank gate_up_experts, StqBank down_experts, const RpbhInput& input,
                   const RpbhInput& middle);
     // The layer's shared expert, whose STQ matrices the decode calls add in the launches of the
     // routed experts (ops::moe_experts_stq_shared_supported).

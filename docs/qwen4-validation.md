@@ -365,8 +365,7 @@ original 0.4731; UD-IQ4_XS has 0.4959 in NInfer and 0.4943 in PyTorch. No task b
 **Checks.** The 3-bit file gives the same perplexity bit for bit with its experts on the GPU, in host memory and on disk
 (41,184 tokens), and on one card and in pipeline stages over two (38,608 tokens). Both files described a chart correctly. On the 24 GB of an RTX 4090 the 3-bit
 file holds 262,144 tokens of context with images and drafts (23,283 MiB) and the 4.5-bit one 131,072 (23,981 MiB, the vision tower streamed
-from host memory). `--tensor-parallel` refuses STQ matrices,
-and CPU threads compute no share of their missing experts.
+from host memory). `--tensor-parallel` refuses STQ matrices.
 
 **Decoding.** A call of up to eight tokens (three on Pascal) multiplies its routed experts and the shared expert in the same launches, one for
 gates and ups and one for downs, and adds them in one sum, with the bits of the separate products
@@ -414,6 +413,22 @@ runs (one run on the RTX 3090 and the RTX 2080 Ti), December 27 and 28, 2026. Th
 | Tesla P40 (250 W) | GPU | none | 17.4 | 17.2 | 16.8 | 295 |
 
 The RTX 3090 ran at its temperature limit, below its usual clock. Drafts were not measured on the RTX 2080 Ti.
+
+**Experts off the GPU.** CPU threads compute a share of the missing experts ([how](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)), with
+the GPU's bits. Decode tok/s of the 3-bit file over seven greedy answers of 300 tokens, one after a prompt of 9,000, default drafts, the IQ4_NL table, 32,768 tokens
+of context, January 2, 2027; two runs each in turns, the same texts in all of them:
+
+| Card and host | Experts | Expert cache | GPU alone | With the CPU's share |
+|---|---|---:|---:|---:|
+| RTX 5060 Ti 16 GB (180 W, PCIe 4.0 x8), Ryzen 9 9900X | host memory | 3,500 MiB | 104.9, 105.0 | 126.1, 126.3 |
+| the same | files in the page cache | 3,500 MiB | 80.5 | 86.5, 87.0 |
+| the same | host memory | automatic | 201.5, 201.6 | 200.7, 200.7 |
+| RTX 5070 (250 W, PCIe 5.0 x16), Ryzen 9 7900X | host memory | 3,500 MiB | 210.3, 210.5 | 208.2, 208.3 |
+| the same | files, the first run not yet all in the page cache | 3,500 MiB | 98.6, 117.5 | 122.5, 123.2 |
+| the same | host memory | automatic | 259.8, 260.3 | 258.2, 258.2 |
+
+On the RTX 5060 Ti the CPU alone (`--expert-dma-share 0`) gave 78.7 and a fixed half 124.3. On PCIe 5.0 x16 a copy from host memory is faster than the CPU,
+and `auto` leaves the CPU out; being ready for it costs up to 1 %, which `--expert-dma-share 1` avoids.
 
 **Several requests at once**, 256 greedy tokens each with reasoning off, no drafts, no table, tokens a second of all requests together, the
 slower of two rounds, December 28, 2026:

@@ -242,16 +242,13 @@ void run(const std::vector<int>& rates, int n, std::uint32_t seed) {
     expect(ops::stq_cpu_supported(up.format(0), latent, up_tables.input) &&
                ops::stq_cpu_supported(down.format(0), width, down_tables.input),
            name + "the CPU does not read these rows");
-    CpuExperts::StqBank bank{std::make_shared<ops::StqCpuBasis>(up_tables.input, latent),
-                             std::make_shared<ops::StqCpuBasis>(down_tables.input, width),
-                             {},
-                             {}};
+    std::vector<QType> up_formats, down_formats;
     for (int e = 0; e < kExperts; ++e) {
-        bank.up.push_back(
-            {up.format(e), ops::stq_expert_factor(up.format(e), latent, up_tables.input)});
-        bank.down.push_back(
-            {down.format(e), ops::stq_expert_factor(down.format(e), width, down_tables.input)});
+        up_formats.push_back(up.format(e));
+        down_formats.push_back(down.format(e));
     }
+    const auto bank = models::StqCpuBases().experts(up_formats, down_formats, up_tables.input,
+                                                    down_tables.input, latent, width);
     using Backend = ops::GgufCpuBackend;
     for (auto backend :
          {Backend::Scalar, Backend::Avx, Backend::Avx2, Backend::AvxVnni, Backend::Avx512Vnni}) {

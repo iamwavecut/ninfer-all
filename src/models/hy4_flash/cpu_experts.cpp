@@ -41,7 +41,7 @@ CpuExperts::CpuExperts(std::vector<CpuExpertLayer> layers, int latent, int width
 bool CpuExperts::computes(const CpuExpertLayer& layer, int latent, int width) noexcept {
     if (is_stq(layer.gate_up) || is_stq(layer.down)) {
         return is_stq(layer.gate_up) && is_stq(layer.down) && !layer.split &&
-               layer.down_basis != nullptr && width % kRowQuantum == 0 && latent % kRowQuantum == 0;
+               layer.stq.down_basis != nullptr && width % kRowQuantum == 0 && latent % kRowQuantum == 0;
     }
     const auto fits = [](QType format, int k) {
         return ops::gguf_cpu_supported(format) && k % gguf_block_shape(format).elements == 0;
@@ -75,9 +75,8 @@ void CpuExperts::gate_rows(const CpuExpertLayer& layer, Job& job, bool up, int b
     float* const out = (up ? job.up : job.gate).data();
     if (is_stq(layer.gate_up)) {
         const std::uint16_t* norms = job.gate_up_norms + (up ? width_ : 0);
-        const auto& stq            = layer.stq_gate_up[std::size_t(job.expert)];
-        return ops::stq_cpu_rows({stq.format, up ? job.up_rows : job.gate_up, norms, latent_,
-                                  stq.factor},
+        const auto& rows           = layer.stq.gate_up[std::size_t(job.expert)];
+        return ops::stq_cpu_rows(rows.matrix(up ? job.up_rows : job.gate_up, norms, latent_),
                                  job.stq_input, begin, end, out, std::size_t(width_), backend_);
     }
     const bool own = up && layer.split;
@@ -89,8 +88,8 @@ void CpuExperts::gate_rows(const CpuExpertLayer& layer, Job& job, bool up, int b
 
 void CpuExperts::down_rows(const CpuExpertLayer& layer, Job& job, int begin, int end) const {
     if (is_stq(layer.down)) {
-        const auto& stq = layer.stq_down[std::size_t(job.expert)];
-        return ops::stq_cpu_rows({stq.format, job.down, job.down_norms, width_, stq.factor},
+        const auto& rows = layer.stq.down[std::size_t(job.expert)];
+        return ops::stq_cpu_rows(rows.matrix(job.down, job.down_norms, width_),
                                  job.stq_middle, begin, end, job.rows.data(), std::size_t(latent_),
                                  backend_);
     }
@@ -133,7 +132,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         }
         job.gate_up = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
         const std::int64_t row_bytes =
-            stq ? stq_row_bytes(layer.stq_gate_up[std::size_t(job.expert)].format, latent_)
+            stq ? stq_row_bytes(layer.stq.gate_up[std::size_t(job.expert)].format, latent_)
                 : layer.gate_up_row_bytes;
         job.up_rows = layer.split ? reinterpret_cast<const std::uint8_t*>(work.blobs[i][1])
                                   : job.gate_up + std::size_t(width_) * row_bytes;
@@ -201,7 +200,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             thread_local std::vector<float> space;
             column.resize(std::size_t(width_));
             const float step =
-                layer.down_basis->quantize(job.middle_bf16.data() + at, column.data(), space);
+                layer.stq.down_basis->quantize(job.middle_bf16.data() + at, column.data(), space);
             job.stq_middle.set(j, column.data(), step);
         } else {
             job.middle.quantize_bf16(j, job.middle_bf16.data() + at, 0, job.middle.groups());

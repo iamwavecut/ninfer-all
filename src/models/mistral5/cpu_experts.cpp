@@ -112,7 +112,7 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
 }
 
 CpuExperts::CpuExperts(int latent, int width, int routes, bool tiled, std::vector<Formats> formats,
-                       std::vector<StqBank> stq, ops::GgufCpuBackend backend)
+                       std::vector<StqCpuExperts> stq, ops::GgufCpuBackend backend)
     : latent_(latent), width_(width), routes_(routes),
       backend_(ops::gguf_cpu_backend_selected(backend)), tiled_(tiled),
       formats_(std::move(formats)), stq_(std::move(stq)) {}
@@ -123,7 +123,7 @@ bool CpuExperts::blocks(std::size_t layer) const {
 }
 
 bool CpuExperts::supports(std::size_t layer) const {
-    if (!stq_.empty()) { return layer < stq_.size() && stq_[layer].up_basis != nullptr; }
+    if (!stq_.empty()) { return layer < stq_.size() && stq_[layer].down_basis != nullptr; }
     return !blocks(layer) || (ops::gguf_cpu_supported(formats_[layer].up) &&
                               ops::gguf_cpu_supported(formats_[layer].down));
 }
@@ -148,7 +148,7 @@ void CpuExperts::open_jobs(const Work& work, std::size_t blobs) {
 ExpertCpuProducts::Done CpuExperts::compute_stq(const Work& work) {
     using Clock         = std::chrono::steady_clock;
     const auto started  = Clock::now();
-    const StqBank& bank = stq_[work.layer];
+    const auto& bank    = stq_[work.layer];
     const int pairs = int(work.ids.size()), latent = latent_, width = width_;
     const int tokens        = pairs / routes_;
     const auto* values      = reinterpret_cast<const std::uint16_t*>(work.inputs);
@@ -162,7 +162,7 @@ ExpertCpuProducts::Done CpuExperts::compute_stq(const Work& work) {
         const auto e   = std::size_t(work.experts[i]);
         job.up_norms   = reinterpret_cast<const std::uint16_t*>(work.blobs[i][2]);
         job.down_norms = reinterpret_cast<const std::uint16_t*>(work.blobs[i][3]);
-        job.up_rows    = bank.up.at(e);
+        job.up_rows    = bank.gate_up.at(e);
         job.down_rows  = bank.down.at(e);
         const int own  = int(job.pairs.size());
         job.stq_input.fit(own, latent);
@@ -181,7 +181,7 @@ ExpertCpuProducts::Done CpuExperts::compute_stq(const Work& work) {
     run(work.pool, std::size_t(tokens), [&](std::size_t t) {
         if (!used[t]) { return; }
         thread_local std::vector<float> space;
-        scales[t] = bank.up_basis->quantize(values + t * latent, codes.data() + t * latent, space);
+        scales[t] = bank.gate_up_basis->quantize(values + t * latent, codes.data() + t * latent, space);
     });
     for (std::size_t i = 0; i < count; ++i) {
         Job& job = jobs_[i];
@@ -195,8 +195,7 @@ ExpertCpuProducts::Done CpuExperts::compute_stq(const Work& work) {
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const RowTask& task = tasks[index];
         Job& job            = jobs_[task.part];
-        ops::stq_cpu_rows({job.up_rows.format, job.up, job.up_norms, latent, job.up_rows.factor},
-                          job.stq_input, task.begin, task.end, job.rows.data(), std::size_t(width),
+        ops::stq_cpu_rows(job.up_rows.matrix(job.up, job.up_norms, latent), job.stq_input, task.begin, task.end, job.rows.data(), std::size_t(width),
                           backend_);
         for (std::size_t c = 0; c < job.pairs.size(); ++c) {
             const float* row = job.rows.data() + c * width;
@@ -223,8 +222,7 @@ ExpertCpuProducts::Done CpuExperts::compute_stq(const Work& work) {
         const RowTask& task = tasks[index];
         Job& job            = jobs_[task.part];
         ops::stq_cpu_rows(
-            {job.down_rows.format, job.down, job.down_norms, width, job.down_rows.factor},
-            job.stq_middle, task.begin, task.end, job.rows.data(), std::size_t(latent), backend_);
+            job.down_rows.matrix(job.down, job.down_norms, width), job.stq_middle, task.begin, task.end, job.rows.data(), std::size_t(latent), backend_);
         for (std::size_t c = 0; c < job.pairs.size(); ++c) {
             const float* row = job.rows.data() + c * latent;
             auto* out        = reinterpret_cast<std::uint16_t*>(work.products) +
