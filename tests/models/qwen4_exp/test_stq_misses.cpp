@@ -8,6 +8,7 @@
 #include "core/device_buffer.h"
 #include "core/pinned_memory.h"
 #include "cuda_availability.h"
+#include "miss_products.h"
 #include "models/flint/kernels.h"
 #include "models/qwen4_exp/expert_misses.h"
 #include "models/stq_cpu_experts.h"
@@ -225,7 +226,7 @@ void run(DeviceContext& device, const Experts& experts, const std::filesystem::p
         cuda_synchronize(device.stream);
         misses.raise_failure();
         std::set<std::int32_t> computed;
-        for (std::int32_t i = 0; i < *call.count; ++i) {
+        for (std::int32_t i = 0; i < ninfer::test::product_count(call); ++i) {
             const std::int32_t pair = call.pairs[i];
             expect(pair >= 0 && pair < tokens * kTop, label + ": a product names a pair");
             expect(std::memcmp(call.products + std::size_t(i) * std::size_t(hidden),

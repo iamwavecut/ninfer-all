@@ -420,14 +420,15 @@ of context, January 2, 2027; two runs each in turns, the same texts in all of th
 
 | Card and host | Experts | Expert cache | GPU alone | With the CPU's share |
 |---|---|---:|---:|---:|
-| RTX 5060 Ti 16 GB (180 W, PCIe 4.0 x8), Ryzen 9 9900X | host memory | 3,500 MiB | 104.9, 105.0 | 125.9, 125.9 |
-| the same | files in the page cache | 3,500 MiB | 81.4 | 86.1, 86.6 |
-| RTX 5070 (250 W, PCIe 5.0 x16), Ryzen 9 7900X | host memory | 3,500 MiB | 203.2, 210.6 | 207.2, 207.4 |
-| the same | files in the page cache | 3,500 MiB | 115.7, 118.3 | 121.4, 121.7 |
-| the same | host memory | automatic | 259.8, 259.9 | 254.0, 254.2 |
+| RTX 5060 Ti 16 GB (180 W, PCIe 4.0 x8), Ryzen 9 9900X | host memory | 3,500 MiB | 104.9, 105.0 | 126.1, 126.3 |
+| the same | files in the page cache | 3,500 MiB | 80.5 | 86.5, 87.0 |
+| the same | host memory | automatic | 201.5, 201.6 | 200.7, 200.7 |
+| RTX 5070 (250 W, PCIe 5.0 x16), Ryzen 9 7900X | host memory | 3,500 MiB | 210.3, 210.5 | 208.2, 208.3 |
+| the same | files, the first run not yet all in the page cache | 3,500 MiB | 98.6, 117.5 | 122.5, 123.2 |
+| the same | host memory | automatic | 259.8, 260.3 | 258.2, 258.2 |
 
-On the RTX 5060 Ti the CPU alone (`--expert-dma-share 0`) gave 78.7 and a fixed half 124.3. On PCIe 5.0 x16 a copy is faster than the CPU, `auto` leaves the
-CPU out, and its probes cost up to 2 %.
+On the RTX 5060 Ti the CPU alone (`--expert-dma-share 0`) gave 78.7 and a fixed half 124.3. On PCIe 5.0 x16 a copy from host memory is faster than the CPU,
+and `auto` leaves the CPU out; being ready for it costs up to 1 %, which `--expert-dma-share 1` avoids.
 
 **Several requests at once**, 256 greedy tokens each with reasoning off, no drafts, no table, tokens a second of all requests together, the
 slower of two rounds, December 28, 2026:

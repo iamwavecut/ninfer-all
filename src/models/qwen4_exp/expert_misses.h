@@ -189,7 +189,8 @@ public:
     ExpertMisses& operator=(const ExpertMisses&) = delete;
 
     // Device views a layer's call uses: the cached pairs' ids, then the missing pairs' ids, tables
-    // and CPU products the host fills (a wide call's counted by stage_wide).
+    // and CPU products the host fills. `count`: in device memory for a narrow call, on the host for a
+    // wide one, whose products stage_wide counts.
     struct Call {
         Tensor cached_ids;
         Tensor missing_ids;

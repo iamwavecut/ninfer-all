@@ -12,11 +12,12 @@ void TimeFit::add(double x, double t, double weight) {
     constexpr double kDecay = 0.99, kPull = 1.0, kReach = 4.0;
     const double line = at(x);
     t   = std::clamp(t, line / kReach, line * kReach);
-    s0_ = kDecay * s0_ + weight;
-    s1_ = kDecay * s1_ + weight * x;
-    s2_ = kDecay * s2_ + weight * x * x;
-    t0_ = kDecay * t0_ + weight * t;
-    t1_ = kDecay * t1_ + weight * x * t;
+    const double keep = std::pow(kDecay, weight);
+    s0_ = keep * s0_ + weight;
+    s1_ = keep * s1_ + weight * x;
+    s2_ = keep * s2_ + weight * x * x;
+    t0_ = keep * t0_ + weight * t;
+    t1_ = keep * t1_ + weight * x * t;
     const double m00 = s0_ + kPull, det = m00 * s2_ - s1_ * s1_;
     if (!(det > 1e-12)) { return; }
     double a = ((t0_ + kPull * prior_) * s2_ - s1_ * t1_) / det;
@@ -33,16 +34,22 @@ void TimeFit::add(double x, double t, double weight) {
 
 ExpertSplit::ExpertSplit() = default;
 
+double ExpertSplit::weight(std::uint64_t& at) {
+    const auto since = std::min<std::uint64_t>(calls_ - at, kMostBetweenProbes);
+    at               = calls_;
+    return std::max(1.0, double(since) / kProbe);
+}
+
 double ExpertSplit::cpu_work(double megabytes, int pairs) {
     constexpr double kTokenWork = 0.25;
     return megabytes * (1.0 + kTokenWork * double(std::max(pairs, 1) - 1));
 }
 
 std::size_t ExpertSplit::cpu_count(std::span<const int> pairs, double megabytes,
-                                   std::size_t gpu_least) {
-    constexpr std::uint32_t kProbe = 8;
+                                   std::size_t gpu_least, bool input) {
     const std::size_t n = pairs.size();
     if (n <= gpu_least) { return 0; }
+    ++calls_;
     std::vector<double> work(n + 1, 0.0); // the CPU's work on experts [g, n)
     for (std::size_t i = n; i-- > gpu_least;) {
         work[i] = work[i + 1] + cpu_work(megabytes, pairs[i]);
@@ -57,10 +64,18 @@ std::size_t ExpertSplit::cpu_count(std::span<const int> pairs, double megabytes,
             gpu     = g;
         }
     }
-    if (gpu == n && without_cpu_ >= kProbe) {
-        gpu = n - 1;
-    } else if (gpu == 0 && without_copies_ >= kProbe) {
-        gpu = 1;
+    without_share_ = gpu < n ? 0 : std::min(without_share_ + 1, kProbe);
+    if (gpu < n) { cpu_probe_ = kProbe; }
+    if (gpu > 0) { copies_probe_ = kProbe; }
+    const auto later = [](std::uint32_t calls) { return std::min(2 * calls, kMostBetweenProbes); };
+    if (!input) {
+        gpu = n;
+    } else if (gpu == n && without_cpu_ >= cpu_probe_) {
+        gpu        = n - 1;
+        cpu_probe_ = later(cpu_probe_);
+    } else if (gpu == 0 && without_copies_ >= copies_probe_) {
+        gpu           = 1;
+        copies_probe_ = later(copies_probe_);
     }
     without_cpu_    = gpu < n ? 0 : without_cpu_ + 1;
     without_copies_ = gpu > 0 ? 0 : without_copies_ + 1;

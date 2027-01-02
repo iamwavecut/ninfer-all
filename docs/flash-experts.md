@@ -531,7 +531,8 @@ does not depend on where its experts reside. A fixed share gives the CPU the exp
 pairs. `auto` gives each call the split whose copies and CPU products end
 soonest by two straight lines fitted to earlier calls' copy and CPU times (a sample counts at most
 four times or a quarter of its line's value); a side left unused for eight calls takes one expert,
-so both lines follow the machine.
+so both lines follow the machine. While it stays out, each such probe comes after twice as many
+calls as the one before, up to 128, and its time counts for the calls it stands for.
 
 The vector kernel computes a few-pair expert's products more slowly than the matrix kernel, so the
 division costs cached and device experts some speed. On an RTX A6000 (two Xeon E5-2699 v4 sockets

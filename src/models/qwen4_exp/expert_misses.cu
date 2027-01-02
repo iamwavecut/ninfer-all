@@ -61,7 +61,18 @@ using Atomic = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>;
 struct Mailbox {
     alignas(64) std::uint32_t requested = 0; // device: the last posted request
     std::uint32_t layer = 0, tokens = 0, missing = 0;
+    std::uint32_t input = 0; // whether the CPU's input came with the request (CallWords::input)
     alignas(64) std::uint32_t prepared = 0; // host: the last request ready
+};
+
+// What the kernels of a call read of its request, in device memory: most calls miss nothing, and a
+// read of host memory in each of them costs a round trip over the bus.
+struct CallWords {
+    std::uint32_t request = 0; // the call's request, 0 without one
+    std::int32_t products = 0; // the CPU's products
+    // Whether a narrow call's input reaches the host. The service writes it with a request's copies
+    // (ExpertSplit::input_wanted), and it holds from the next call on.
+    std::uint32_t input = 1;
 };
 
 // [ranges[2i], ranges[2i + 1]) for i < kRanges: a layer's cached blocks.
@@ -96,7 +107,7 @@ __global__ void __launch_bounds__(kSplitThreads)
                  const void* const* __restrict__ gate, const std::uintptr_t* __restrict__ ranges,
                  std::int32_t* __restrict__ cached, std::int32_t* __restrict__ host_ids,
                  std::int32_t* __restrict__ host_missing, std::int32_t* __restrict__ missing_ids,
-                 std::int32_t* product_count, const uint4* __restrict__ m,
+                 CallWords* words, const uint4* __restrict__ m,
                  uint4* __restrict__ host_m, int m_vectors, Mailbox* box,
                  std::uint32_t layer, int tokens, int top, int keep_ranks, bool post,
                  std::uint32_t* need, RouteRing ring) {
@@ -161,9 +172,10 @@ __global__ void __launch_bounds__(kSplitThreads)
     if (count == 0) {
         // No request: stage two adds nothing.
         if (threadIdx.x == 0) {
-            *product_count = 0;
-            need[0]        = 0;
-            need[1]        = 0;
+            words->request  = 0;
+            words->products = 0;
+            need[0]         = 0;
+            need[1]         = 0;
         }
         return;
     }
@@ -171,7 +183,8 @@ __global__ void __launch_bounds__(kSplitThreads)
     if (first) { host_missing[at] = 2 * threadIdx.x; }
     if (second) { host_missing[at + int(first)] = 2 * threadIdx.x + 1; }
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) { host_ids[p] = ids[p]; }
-    if (host_m != nullptr) {
+    const bool input = host_m != nullptr && (!post || words->input != 0);
+    if (input) {
         // Sixteen bytes a store: a wide call's input is up to 320 KiB (a latent layer's pair inputs
         // up to 1.3 MiB).
         for (int i = threadIdx.x; i < m_vectors; i += blockDim.x) { host_m[i] = m[i]; }
@@ -181,23 +194,30 @@ __global__ void __launch_bounds__(kSplitThreads)
     if (threadIdx.x == 0) {
         need[1] = std::uint32_t(count);
         if (!post) {
-            need[0] = 0;
+            words->request = 0;
+            need[0]        = 0;
             return;
         }
         const std::uint32_t sequence = Atomic(box->requested).load(cuda::memory_order_relaxed) + 1;
         box->layer   = layer;
         box->tokens  = std::uint32_t(tokens);
         box->missing = std::uint32_t(count);
-        need[0]      = sequence;
+        box->input      = std::uint32_t(input);
+        need[0]         = sequence;
+        words->request  = sequence;
+        words->products = 0;
         Atomic(box->requested).store(sequence, cuda::memory_order_release);
     }
 }
 
-__global__ void wait_kernel(Mailbox* box, const std::uint32_t* need, std::uint64_t limit_ns) {
-    const std::uint32_t sequence = *need;
+// Waits for the answer to the call's request and takes the count of the CPU's products from it.
+__global__ void wait_kernel(Mailbox* box, CallWords* words, const std::int32_t* product_count,
+                            std::uint64_t limit_ns) {
+    const std::uint32_t sequence = words->request;
     if (sequence == 0) { return; }
     core::HostAnswerWait wait(limit_ns);
     while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) { wait.pause(128); }
+    words->products = *product_count;
 }
 
 // A device table entry change of an admission: `expert` now reads `at`.
@@ -237,7 +257,9 @@ struct ExpertMisses::Impl {
         Mailbox* box = nullptr;
         // missing_device: a narrow call's missing pairs, or two halves of a wide call's rounds'.
         DeviceBuffer cached_ids, missing_device, staging;
-        // [0]: the call's request, 0 without one; [1]: its missing experts.
+        DeviceBuffer words;                            // CallWords
+        std::unique_ptr<PinnedHostBuffer> input_words; // the values of CallWords::input
+        // For the host. [0]: the call's request, 0 without one; [1]: its missing experts.
         std::unique_ptr<PinnedHostBuffer> need;
         // Wide calls: each round's missing pairs, [round][pairs]; the split's completion; each
         // staging half's last round copied (copies stream) and its products done (compute stream).
@@ -513,6 +535,14 @@ struct ExpertMisses::Impl {
             rank.box        = ::new (rank.box_memory->data()) Mailbox();
             rank.cached_ids     = DeviceBuffer(std::size_t(pair_capacity) * 4);
             rank.missing_device = DeviceBuffer(2 * std::size_t(pair_capacity) * 4);
+            rank.words          = DeviceBuffer(sizeof(CallWords));
+            {
+                rank.input_words = std::make_unique<PinnedHostBuffer>(2 * sizeof(std::uint32_t));
+                auto* values     = static_cast<std::uint32_t*>(rank.input_words->data());
+                values[0] = 0, values[1] = 1;
+                const CallWords first{};
+                CUDA_CHECK(cudaMemcpy(rank.words.p, &first, sizeof(first), cudaMemcpyHostToDevice));
+            }
             rank.staging    = DeviceBuffer(2 * half_bytes);
             rank.staging.fill(0);
             rank.need          = std::make_unique<PinnedHostBuffer>(64);
@@ -578,8 +608,8 @@ struct ExpertMisses::Impl {
             // copy kernel loaded with its queue.
             patch_kernel<<<1, 32, 0, rank.copies>>>(nullptr, 0);
             wait_kernel<<<1, 1, 0, rank.copies>>>(
-                rank.box, static_cast<const std::uint32_t*>(rank.need->data()),
-                host_answer_limit_ns());
+                rank.box, static_cast<CallWords*>(rank.words.p),
+                static_cast<const std::int32_t*>(rank.product_count->data()), host_answer_limit_ns());
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(ninfer::wait_for_stream(rank.copies));
         }
@@ -1311,11 +1341,11 @@ struct ExpertMisses::Impl {
 
     // The CPU's count of a request's missing experts, the last of `order` (most pairs first).
     static std::size_t balance(ExpertSplit& split, const MissLayer& layer,
-                               const std::vector<std::pair<int, std::int32_t>>& order) {
+                               const std::vector<std::pair<int, std::int32_t>>& order, bool input) {
         std::vector<int> pairs;
         pairs.reserve(order.size());
         for (const auto& [uses, expert] : order) { pairs.push_back(uses); }
-        return split.cpu_count(pairs, mean_megabytes(layer, order));
+        return split.cpu_count(pairs, mean_megabytes(layer, order), 0, input);
     }
 
     // The staging one expert of `layer` takes: its projections at 256-byte boundaries and the
@@ -1489,7 +1519,7 @@ struct ExpertMisses::Impl {
         std::size_t cpu_count = 0;
         if (cpu_capable(layer)) {
             cpu_count = options.cpu_balance
-                            ? balance(split, layer, order)
+                            ? balance(split, layer, order, box.input != 0)
                             : std::min(order.size(), std::size_t(std::lround(
                                                          double(order.size()) * options.cpu_share)));
         }
@@ -1565,6 +1595,14 @@ struct ExpertMisses::Impl {
             if (gpu_count > 0) {
                 queue_copy(rank, kernel, rank.missing_device.p, missing_ids,
                            std::uint64_t(pairs) * 4, cudaMemcpyHostToDevice);
+                copies = true;
+            }
+            if (options.cpu_balance && cpu_capable(layer) &&
+                split.input_wanted() != (box.input != 0)) {
+                const auto* values = static_cast<const std::uint32_t*>(rank.input_words->data());
+                queue_copy(rank, kernel, &static_cast<CallWords*>(rank.words.p)->input,
+                           values + int(split.input_wanted()), sizeof(std::uint32_t),
+                           cudaMemcpyHostToDevice);
                 copies = true;
             }
             if (kernel) {
@@ -1782,8 +1820,7 @@ struct ExpertMisses::Impl {
             static_cast<std::int32_t*>(rank.host_ids->data()),
             static_cast<std::int32_t*>(rank.host_missing->data()),
             static_cast<std::int32_t*>(rank.missing_device.p),
-            static_cast<std::int32_t*>(rank.product_count->data()),
-            static_cast<const uint4*>(m.data),
+            static_cast<CallWords*>(rank.words.p), static_cast<const uint4*>(m.data),
             cpu_input ? static_cast<uint4*>(rank.host_m->data()) : nullptr,
             int(input_bytes / 16), rank.box, std::uint32_t(index), tokens, top,
             int(options.tail_skip_rank),
@@ -1821,7 +1858,9 @@ struct ExpertMisses::Impl {
         }
         call.products     = cpu_input ? static_cast<const float*>(rank.products->data()) : nullptr;
         call.pairs        = static_cast<const std::int32_t*>(rank.product_pairs->data());
-        call.count        = static_cast<const std::int32_t*>(rank.product_count->data());
+        // A wide call's count stays on the host, where stage_wide leaves it.
+        call.count = wide ? static_cast<const std::int32_t*>(rank.product_count->data())
+                          : &static_cast<const CallWords*>(rank.words.p)->products;
         // A wide call's products are counted once stage_wide has them.
         call.max_products = cpu_input && !wide ? pairs : 0;
         return call;
@@ -2020,13 +2059,13 @@ struct ExpertMisses::Impl {
 
     void await(std::size_t index, cudaStream_t stream) {
         Rank& rank = ranks.at(layers.at(index).rank);
-        const auto* need = static_cast<const std::uint32_t*>(rank.need->data());
+        auto* words = static_cast<CallWords*>(rank.words.p);
         if (rank.kernel_call) {
             // The copy kernel runs on the call's stream after the cached stage, and copies the
             // request's experts once the service publishes them: the service submits no device
             // work and waits for none. Under WDDM a copy the service launched while a replayed
             // layer waited on the device never ran (#357).
-            rank.segments->launch_published(stream, need);
+            rank.segments->launch_published(stream, &words->request);
         }
         if (!capturing(stream)) {
             // Eager: wait on the host, so a lazily loaded kernel never waits behind a GPU spin. The
@@ -2045,12 +2084,15 @@ struct ExpertMisses::Impl {
                     if (failure) { std::rethrow_exception(failure); }
                 }
             }
+            if (sequence == 0 || !rank.cpu_input) { return; }
+        } else if (rank.kernel_call && !rank.cpu_input) {
+            // Without CPU products the service publishes the copies once everything else is
+            // written: the copy kernel's wait is the call's.
             return;
         }
-        // Without CPU products the service publishes the copies once everything else is written:
-        // the copy kernel's wait is the call's.
-        if (rank.kernel_call && !rank.cpu_input) { return; }
-        wait_kernel<<<1, 1, 0, stream>>>(rank.box, need, host_answer_limit_ns());
+        wait_kernel<<<1, 1, 0, stream>>>(rank.box, words,
+                                         static_cast<const std::int32_t*>(rank.product_count->data()),
+                                         host_answer_limit_ns());
         CUDA_CHECK(cudaGetLastError());
     }
 
