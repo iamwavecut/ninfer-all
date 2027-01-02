@@ -473,6 +473,14 @@ void test_dictated(const std::vector<std::string>& vocab) {
     expect(next("{\n  \"customer\": \"Ann\","), "\n  \"items\": [");
     expect(next("{\n  \"customer\": \"Ann\",\n  \"items\": [\n    {"),
            "\n      \"name\": \"");
+    // A token that ends inside the whitespace leaves the rest of it.
+    expect(next("{\n  \"customer\": \"Ann\",\n"), "  \"items\": [");
+    expect(next("{\n  \"customer\": \"Ann\",\n "), " \"items\": [");
+    expect(next("{\n  \"customer\": \"Ann\",\n  "), "\"items\": [");
+    expect(next("{\n  \"customer\": \"Ann\",\n  \"items\": [\n    {\n"), "      \"name\": \"");
+    expect(next(R"({"customer": "Ann", )"), R"("items": [)");
+    // Whitespace that is not the usual one goes on as it is.
+    expect(next("{\n  \"customer\": \"Ann\", "), "\"items\": [");
     // So too in an answer longer than the text a state keeps.
     std::string items = "{\n  \"customer\": \"Ann\",\n  \"items\": [";
     for (int i = 0; i < 400; ++i) {
