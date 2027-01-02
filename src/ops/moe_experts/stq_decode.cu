@@ -147,12 +147,12 @@ constexpr int kColumns = 4; // that share a decoded tile
 // (Tesla P40).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
 template <int kC>
-inline constexpr int kUpGroup = kC == 1 ? 2 : kGroup;
+inline constexpr int kUpGroup = 2;
 template <int kC>
 inline constexpr bool kUpAhead = false;
 #else
 template <int kC>
-inline constexpr int kUpGroup = kGroup;
+inline constexpr int kUpGroup = kC == 1 ? kGroup : 2;
 template <int kC>
 inline constexpr bool kUpAhead = kC == 1;
 #endif
@@ -286,8 +286,9 @@ up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs,
 // 4090: 14.6 us where one band and four blocks took 16.0).
 constexpr int kOneBands = 2;
 
-template <int kC>
-__global__ void __launch_bounds__(kUpWarps * 32, kC == 1 ? 3 : 2) stq_decode_up_kernel(UpCall c) {
+template <int kC, int kFixedBits = 0>
+__global__ void __launch_bounds__(kUpWarps * 32, (kC == 1 || kFixedBits != 0) ? 3 : 2)
+    stq_decode_up_kernel(UpCall c) {
     ninfer::pdl::arch_enter();
     __shared__ int partial[kUpWarps][kColumns][kTile];
     __shared__ int pairs[kStqDecodeTokens], inputs[kStqDecodeTokens], count;
@@ -353,7 +354,11 @@ __global__ void __launch_bounds__(kUpWarps * 32, kC == 1 ? 3 : 2) stq_decode_up_
         up_rows<kBits, kC, 1>(m, own, c.k, input, inputs, pairs, n, c.out, 2 * c.rows, first_row,  \
                               partial);                                                            \
     }
-    NINFER_STQ_SWITCH(m.bits, NINFER_STQ_UP)
+    if constexpr (kFixedBits != 0) {
+        NINFER_STQ_UP(kFixedBits)
+    } else {
+        NINFER_STQ_SWITCH(m.bits, NINFER_STQ_UP)
+    }
 #undef NINFER_STQ_UP
 }
 
@@ -376,9 +381,11 @@ constexpr int kDownWarps = 16;
 // tiles of all experts; a group's sums join those of its pair in shared memory. A block has a
 // multiprocessor's registers to itself: beside a read-ahead lane two of them took 21.2 us, one
 // 14.8 (RTX 4090).
-template <int kTokens>
-__global__ void __launch_bounds__(kDownWarps * 32) stq_decode_down_kernel(DownCall c) {
+template <int kTokens, int kFixedBits = 0>
+__global__ void __launch_bounds__(kDownWarps * 32, kFixedBits != 0 ? 2 : 1)
+    stq_decode_down_kernel(DownCall c) {
     ninfer::pdl::arch_enter();
+    constexpr int kDG    = kGroup;
     constexpr int kSlots = kTokens * kStqDecodeTop + 1, kPairs = kTokens * (kStqDecodeTop + 1);
     __shared__ __align__(16) uint4 raw[kSlots * 4];
     __shared__ int total[kPairs][kTile];
@@ -412,19 +419,19 @@ __global__ void __launch_bounds__(kDownWarps * 32) stq_decode_down_kernel(DownCa
         for (int j = 0; j < records[slot].n; ++j) { slot_of[records[slot].pairs[j]] = short(slot); }
     }
     __syncthreads();
-    const int tiles = c.k / kTile, last = tiles - 1, groups = (tiles + kGroup - 1) / kGroup;
+    const int tiles = c.k / kTile, last = tiles - 1, groups = (tiles + kDG - 1) / kDG;
     const int items            = count * groups;
     const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
-    const auto inputs_of       = [&](int pair, int group, uint2(&x)[kGroup]) {
+    const auto inputs_of       = [&](int pair, int group, uint2(&x)[kDG]) {
         const std::uint32_t* at = c.input.codes + std::int64_t(pair) * (c.k / 4) + column / 2 +
-                                  std::int64_t(group) * kGroup * 4;
-        const int end = last - group * kGroup; // the last tile there is
+                                  std::int64_t(group) * kDG * 4;
+        const int end = last - group * kDG; // the last tile there is
 #pragma unroll
-        for (int i = 0; i < kGroup; ++i) {
+        for (int i = 0; i < kDG; ++i) {
             x[i] = i <= end ? make_uint2(at[4 * i], at[4 * i + 2]) : make_uint2(0, 0);
         }
     };
-    const auto load = [&](int item, uint2(&words)[kGroup], uint2(&x)[kGroup]) {
+    const auto load = [&](int item, uint2(&words)[kDG], uint2(&x)[kDG]) {
         const Record& r = records[active[item / groups]];
         const int group = item % groups;
 #define NINFER_STQ_WORDS(kBits)                                                                    \
@@ -432,44 +439,52 @@ __global__ void __launch_bounds__(kDownWarps * 32) stq_decode_down_kernel(DownCa
         constexpr int kWords = orbit::format(kBits).tile_words();                                  \
         const Window<kBits> window(lane);                                                          \
         const TileCursor<kBits, Window<kBits>> from(                                               \
-            window, r.down.tiles + (std::int64_t(band) * tiles + group * kGroup) * kWords);        \
-        if (group < tiles / kGroup) {                                                              \
-            _Pragma("unroll") for (int i = 0; i < kGroup; ++i) {                                   \
+            window, r.down.tiles + (std::int64_t(band) * tiles + group * kDG) * kWords);           \
+        if (group < tiles / kDG) {                                                                 \
+            _Pragma("unroll") for (int i = 0; i < kDG; ++i) {                                      \
                 words[i] = from.words(window, i);                                                  \
             }                                                                                      \
         } else {                                                                                   \
-            _Pragma("unroll") for (int i = 0; i < kGroup; ++i) {                                   \
-                words[i] = from.words_at(window, min(i, last - group * kGroup) * kWords);          \
+            _Pragma("unroll") for (int i = 0; i < kDG; ++i) {                                      \
+                words[i] = from.words_at(window, min(i, last - group * kDG) * kWords);             \
             }                                                                                      \
         }                                                                                          \
     }
-        NINFER_STQ_SWITCH(r.down.bits, NINFER_STQ_WORDS)
+        if constexpr (kFixedBits != 0) {
+            NINFER_STQ_WORDS(kFixedBits)
+        } else {
+            NINFER_STQ_SWITCH(r.down.bits, NINFER_STQ_WORDS)
+        }
 #undef NINFER_STQ_WORDS
         inputs_of(r.pairs[0], group, x);
     };
-    uint2 words[kGroup], next_words[kGroup], x[kGroup], next_x[kGroup];
+    uint2 words[kDG], next_words[kDG], x[kDG], next_x[kDG];
     if (warp < items) { load(warp, next_words, next_x); }
     for (int item = warp; item < items; item += kDownWarps) {
 #pragma unroll
-        for (int i = 0; i < kGroup; ++i) {
+        for (int i = 0; i < kDG; ++i) {
             words[i] = next_words[i];
             x[i]     = next_x[i];
         }
         if (item + kDownWarps < items) { load(item + kDownWarps, next_words, next_x); }
         const Record& r = records[active[item / groups]];
-        uint2 codes[kGroup];
+        uint2 codes[kDG];
 #define NINFER_STQ_CODES(kBits)                                                                    \
     {                                                                                              \
         const Window<kBits> window(lane);                                                          \
-        _Pragma("unroll") for (int i = 0; i < kGroup; ++i) { codes[i] = window.codes(words[i]); }  \
+        _Pragma("unroll") for (int i = 0; i < kDG; ++i) { codes[i] = window.codes(words[i]); }     \
     }
-        NINFER_STQ_SWITCH(r.down.bits, NINFER_STQ_CODES)
+        if constexpr (kFixedBits != 0) {
+            NINFER_STQ_CODES(kFixedBits)
+        } else {
+            NINFER_STQ_SWITCH(r.down.bits, NINFER_STQ_CODES)
+        }
 #undef NINFER_STQ_CODES
         for (int j = 0; j < r.n; ++j) {
             if (j > 0) { inputs_of(r.pairs[j], item % groups, x); }
             int low = 0, high = 0;
 #pragma unroll
-            for (int i = 0; i < kGroup; ++i) {
+            for (int i = 0; i < kDG; ++i) {
                 const int four = int(__byte_perm(x[i].x, x[i].y, halves));
                 low            = orbit::cuda::dot4(four, int(codes[i].x), low);
                 high           = orbit::cuda::dot4(four, int(codes[i].y), high);
@@ -680,9 +695,27 @@ void stq_decode_up(const GgufMoeDecode& state, const std::int32_t* ids, const Gg
     c.missing = missing;
     const dim3 blocks(unsigned(2 * state.width / kTile / (state.tokens == 1 ? kOneBands : 1)),
                       unsigned(c.pairs + (shared ? 1 : 0)));
-    pdl::launch_arch(blocks, kUpWarps * 32, 0, stream,
-                     state.tokens == 1 ? stq_decode_up_kernel<1> : stq_decode_up_kernel<kColumns>,
-                     c);
+    const int up_bits =
+        (c.gate_up.widths == nullptr &&
+         (!shared || (c.shared[0].bits == c.gate_up.width && c.shared[1].bits == c.gate_up.width)))
+            ? c.gate_up.width
+            : 0;
+    const auto launch_up = [&]<int kB>() {
+        pdl::launch_arch(blocks, kUpWarps * 32, 0, stream,
+                         state.tokens == 1 ? stq_decode_up_kernel<1, kB>
+                                           : stq_decode_up_kernel<kColumns, kB>,
+                         c);
+    };
+    switch (up_bits) {
+    case 2: launch_up.template operator()<2>(); break;
+    case 3: launch_up.template operator()<3>(); break;
+    case 4: launch_up.template operator()<4>(); break;
+    case 24: launch_up.template operator()<24>(); break;
+    case 28: launch_up.template operator()<28>(); break;
+    case 40: launch_up.template operator()<40>(); break;
+    case 5: launch_up.template operator()<5>(); break;
+    default: launch_up.template operator()<0>(); break;
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -722,10 +755,27 @@ void stq_decode_down(const GgufMoeDecode& state, const GgufMoeWeights& banks,
     down.top           = state.top;
     down.pairs         = pairs;
     down.tokens        = state.tokens;
-    pdl::launch_arch(dim3(unsigned(state.hidden / kTile)), kDownWarps * 32, 0, stream,
-                     state.tokens == 1 ? stq_decode_down_kernel<1>
-                                       : stq_decode_down_kernel<kStqDecodeTokens>,
-                     down);
+    const int down_bits =
+        (stq.down->table() == nullptr &&
+         (sum.shared == nullptr || stq_width(stq.shared_down->qtype) == stq.down->width()))
+            ? stq.down->width()
+            : 0;
+    const auto launch_down = [&]<int kB>() {
+        pdl::launch_arch(dim3(unsigned(state.hidden / kTile)), kDownWarps * 32, 0, stream,
+                         state.tokens == 1 ? stq_decode_down_kernel<1, kB>
+                                           : stq_decode_down_kernel<kStqDecodeTokens, kB>,
+                         down);
+    };
+    switch (down_bits) {
+    case 2: launch_down.template operator()<2>(); break;
+    case 3: launch_down.template operator()<3>(); break;
+    case 4: launch_down.template operator()<4>(); break;
+    case 24: launch_down.template operator()<24>(); break;
+    case 28: launch_down.template operator()<28>(); break;
+    case 40: launch_down.template operator()<40>(); break;
+    case 5: launch_down.template operator()<5>(); break;
+    default: launch_down.template operator()<0>(); break;
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
