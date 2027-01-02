@@ -1,6 +1,7 @@
 #include "core/linear_attention_state.h"
 
 #include "core/device_launch.h"
+#include "core/host_copy.h"
 
 #include <limits>
 #include <stdexcept>
@@ -243,11 +244,11 @@ void LinearAttentionStatePool::zero_slot(std::int32_t slot, cudaStream_t stream)
     validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool zero_slot");
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
         const Tensor state = conv_slot(layer, slot);
-        CUDA_CHECK(cudaMemsetAsync(state.data, 0, state.bytes(), stream));
+        clear_state(state.data, state.bytes(), stream);
     }
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
         const Tensor state = recurrent_slot(layer, slot);
-        CUDA_CHECK(cudaMemsetAsync(state.data, 0, state.bytes(), stream));
+        clear_state(state.data, state.bytes(), stream);
     }
 }
 

@@ -1,9 +1,10 @@
 #pragma once
 
 // Copies of kept state (KV pages, recurrent states, context images) between a device and
-// page-locked host memory. Windows and WSL2 page device memory and charge page-locked memory
-// against the same budget: a copy whose memory the driver cannot make resident fails with
-// cudaErrorMemoryAllocation, and the context stays usable.
+// page-locked host memory, and the clearing of a state for a new sequence. Windows and WSL2 page
+// device memory and charge page-locked memory against the same budget: a copy or memset whose
+// memory the driver cannot make resident fails with cudaErrorMemoryAllocation, and the context
+// stays usable.
 
 #include "core/device_launch.h"
 #include "core/device_wait.h"
@@ -16,14 +17,13 @@
 
 namespace ninfer {
 
-// The driver refused a copy for want of memory. A failed allocation, so what recovers from those
-// recovers from it: nothing of the refused copy ran, copies queued before it may still run on
-// other streams.
+// The driver refused a copy or a memset for want of memory. A failed allocation, so what recovers
+// from those recovers from it: nothing of the refused copy ran, copies queued before it may still
+// run on other streams.
 class HostCopyRefused : public std::bad_alloc {
 public:
     [[nodiscard]] const char* what() const noexcept override {
-        return "the driver refused a copy between the device and page-locked host memory: out of "
-               "memory";
+        return "the driver refused to copy or clear kept state: out of memory";
     }
 };
 
@@ -45,6 +45,11 @@ void queue_host_copy(cudaStream_t stream, Queue&& queue) {
         }
     }
     CUDA_CHECK(error);
+}
+
+// Clears a run of a sequence's state on its device.
+inline void clear_state(void* device, std::size_t bytes, cudaStream_t stream) {
+    queue_host_copy(stream, [&] { return cudaMemsetAsync(device, 0, bytes, stream); });
 }
 
 // One run of a context image, to its pages with `save`, else from them.
