@@ -15,6 +15,9 @@
 
 namespace ninfer::models {
 
+struct ExpertBanks;
+class StqExperts;
+
 // A layer's experts as CPU threads compute them from the same tiles and norms
 // (ops/moe_experts/stq_expert_cpu.h): the bases of the two inputs in host memory, and every
 // expert's rows. Without bases the CPU does not compute them.
@@ -42,6 +45,9 @@ public:
     [[nodiscard]] StqCpuExperts
     experts(std::span<const QType> gate_up, std::span<const QType> down,
             const RpbhInput& gate_up_basis, const RpbhInput& down_basis, int hidden, int width);
+    // Every expert of `bank`, whose inputs take the tables of `device`.
+    [[nodiscard]] StqCpuExperts experts(const ExpertBanks& bank, const StqExperts& device,
+                                        int hidden, int width);
 
 private:
     [[nodiscard]] std::shared_ptr<const ops::StqCpuBasis> host(const RpbhInput& basis, int k);

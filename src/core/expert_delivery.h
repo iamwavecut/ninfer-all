@@ -289,6 +289,8 @@ public:
         const void* data = nullptr;
         std::size_t bytes = 0;
     };
+    // The most inputs of a begin: an activation of two parts, the route weights, the tokens' factors.
+    static constexpr int kCpuInputs = 4;
 
     // Capturable. The next begin must follow every consumer of the preceding call on stream, and
     // every begin needs its await. Cached pairs can run immediately. Missing pairs run only after

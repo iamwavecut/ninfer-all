@@ -14,7 +14,7 @@
 #include "core/tensor_parallel.h"
 #include "core/vmm.h"
 #include "core/weight_view.h"
-#include "models/gemma4/cpu_experts.h"
+#include "models/cpu_experts.h"
 #include "models/gemma4/kernels.h"
 #include "models/kv_page_pool.h"
 #include "models/gemma4/vision.h"
@@ -925,24 +925,26 @@ struct Executor::Impl {
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
                 throw std::invalid_argument("Gemma 4: the DMA share must be 0..1 and CPU threads 0..256");
             }
+            const CpuExpertShape shape{hidden, int(config.moe_intermediate_size),
+                                       int(config.top_k_experts)};
             std::vector<CpuExpertLayer> cpu_layers;
+            StqCpuBases cpu_bases;
             bool computes = false;
-            for (const auto& bank : model.expert_banks()) {
-                cpu_layers.push_back({bank.gate_up_type, bank.down_type,
-                                      std::int64_t(bank.gate_up_row_bytes),
-                                      std::int64_t(bank.down_row_bytes)});
-                computes = computes || CpuExperts::computes(cpu_layers.back(), hidden,
-                                                            int(config.moe_intermediate_size));
+            for (const auto& p : layers) {
+                if (p.delivery_layer < 0) { continue; }
+                const auto& bank = model.expert_banks()[std::size_t(p.delivery_layer)];
+                auto& layer      = cpu_layers.emplace_back(bank);
+                if (p.stq_experts()) {
+                    layer.stq = cpu_bases.experts(bank, p.stq_banks.at(0), hidden, shape.width);
+                }
+                computes = computes || CpuExperts::computes(layer, shape);
             }
-            if (computes && options.expert_dma_share.value_or(0.0F) < 1) {
-                cpu_experts = std::make_unique<CpuExperts>(std::move(cpu_layers), hidden,
-                    int(config.moe_intermediate_size), int(config.top_k_experts));
-                transport.cpu.products      = cpu_experts.get();
-                transport.cpu.input_bytes   = cpu_experts->input_bytes();
-                transport.cpu.product_bytes = cpu_experts->product_bytes();
-                transport.cpu.share         = 1.0 - double(dma_share);
-                transport.cpu.balance       = !options.expert_dma_share;
-                transport.cpu.threads       = options.expert_cpu_threads;
+            if (computes && dma_share < 1) {
+                cpu_experts = std::make_unique<CpuExperts>(
+                    std::move(cpu_layers), shape,
+                    CpuExpertActivation{.formula = {.kind = ops::StqActivation::Kind::Geglu}});
+                cpu_experts->serve(transport.cpu, options.expert_dma_share,
+                                   options.expert_cpu_threads);
             }
             for (const auto& source : sources) { delivered_experts += source.experts.size(); }
             transport.residents = expert_residents(model.storage_stats().device_bytes(0));
@@ -1864,8 +1866,9 @@ struct Executor::Impl {
         gguf::moe_keep_experts(ids, pairs, static_cast<const std::int32_t*>(p.expert_held[rank].p), mine,
                                on);
         if (stq_decodes(p, rank, t)) {
-            p.stq_banks.at(rank).decode(stq_decode_call(tables, t), x, {.ids = mine},
-                                        {.fixed = fixed, .weights = weights}, space, on);
+            const models::StqExperts& stq = p.stq_banks.at(rank);
+            stq.decode(stq_decode_call(tables, t), stq.input(x, t, hidden, space, on),
+                       {.ids = mine}, {.fixed = fixed, .weights = weights}, space, on);
             return;
         }
         const gguf::MoeRouting routing = gguf::moe_sort_routes(
@@ -2399,22 +2402,23 @@ struct Executor::Impl {
                 routing = gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
             }
         }
+        const bool decodes = stq_decodes(p, 0, t); // STQ experts
         // A decode or verification call may leave misses to the CPU, which reads the quantized
         // activation and the route weights.
-        const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
+        const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && (vector || decodes);
         if (quantize) { gguf::quantize_vector_activation(x, hidden, t, nullptr, act, stream); }
         if (model.expert_parallel()) {
             experts_parallel(p, x, act, ids, weights, t, combine, mlp);
             return;
         }
+        ops::StqExpertInput stq_x;
+        if (decodes) { stq_x = p.stq_banks.at(0).input(x, t, hidden, *workspace, stream); }
         std::optional<ExpertDelivery::Call> call;
         if (delivery) {
-            const std::array<ExpertDelivery::Input, 2> inputs{
-                ExpertDelivery::Input{act, cpu ? cpu_experts->activation_bytes(t) : 0},
-                ExpertDelivery::Input{weights, cpu ? cpu_experts->weight_bytes(t) : 0}};
-            call = delivery->begin(std::size_t(p.delivery_layer), ids, std::uint32_t(pairs), stream,
-                                   cpu ? std::span<const ExpertDelivery::Input>(inputs)
-                                       : std::span<const ExpertDelivery::Input>());
+            const auto layer = std::size_t(p.delivery_layer);
+            std::vector<ExpertDelivery::Input> inputs;
+            if (cpu) { inputs = cpu_experts->inputs(layer, t, {act, stq_x, weights}); }
+            call = delivery->begin(layer, ids, std::uint32_t(pairs), stream, inputs);
         }
         const auto* tables = delivery ? delivery->tables(std::size_t(p.delivery_layer))
                                       : static_cast<const void* const*>(p.tables.p);
@@ -2487,17 +2491,20 @@ struct Executor::Impl {
             mlp();
             if (delivery) { delivery->await(stream); }
         };
-        if (stq_decodes(p, 0, t)) {
-            auto* rows =
-                static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * hidden * 4).data);
-            p.stq_banks.at(0).decode(stq_decode_call(tables, t), x,
+        if (decodes) {
+            // The exact fixed-point sum of the vector kernels' calls, to which the CPU's pairs add.
+            auto* sums = static_cast<unsigned long long*>(
+                workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
+            p.stq_banks.at(0).decode(stq_decode_call(tables, t), stq_x,
                                      {.ids         = call ? call->cached_ids : ids,
                                       .missing_ids = call ? call->missing_ids : nullptr,
                                       .arrive      = arrive},
-                                     {.rows = rows}, *workspace, stream);
-            combine.moe_rows    = rows;
-            combine.moe_weights = weights;
-            combine.top_k       = k;
+                                     {.fixed = sums, .weights = weights}, *workspace, stream);
+            if (call && call->cpu != nullptr) {
+                kernels::add_fixed(sums, call->products, call->cpu, std::int64_t(t) * hidden,
+                                   stream);
+            }
+            combine.moe_fixed = sums;
             return;
         }
         arrive();

@@ -3,14 +3,18 @@
 // products of ops::stq_expert_rows, which test_moe_stq_rows holds against the FP64 oracle, with the
 // family's own activation kernel between them, and the exact fixed-point sum. So every output is
 // compared bit for bit: FP32 and BF16 rows by pair and the sum, of a whole call and of one whose
-// missing experts arrive while the others run.
+// missing experts arrive while the others run, and the sum by CPU threads (models::CpuExperts).
+#include "core/cpu_spin_pool.h"
 #include "core/device_launch.h"
 #include "cuda_availability.h"
+#include "models/cpu_expert_inputs.h"
+#include "models/cpu_experts.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/flint/kernels.h"
 #include "models/gemma4/kernels.h"
 #include "models/hy4_flash/kernels.h"
 #include "models/inkling2/kernels.h"
+#include "models/stq_cpu_experts.h"
 #include "ops/common/clamped_relu2.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/moe_experts/stq_products.h"
@@ -26,6 +30,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <numeric>
@@ -53,6 +58,8 @@ struct Family {
 
 struct Bank {
     std::vector<DeviceBuffer> data;
+    std::vector<std::vector<std::uint8_t>> host;
+    std::vector<std::size_t> behind; // the norms, of each matrix
     std::vector<QType> formats;
     std::vector<const void*> tiles, norms;
     DeviceBuffer d_tiles, d_norms;
@@ -60,10 +67,10 @@ struct Bank {
     std::size_t bytes = 0; // of the longest matrix
 
     Bank(std::mt19937& rng, const std::vector<int>& rates, int rows, int k, bool offsets) {
-        std::vector<std::size_t> behind;
         for (int e = 0; e < kDistinct; ++e) {
             const Matrix m = make_matrix(rng, rows, k, rates[std::size_t(e) % rates.size()], {});
             data.push_back(to_device(m.payload));
+            host.push_back(m.payload);
             bytes = std::max(bytes, m.payload.size());
             behind.push_back(m.geometry.scale_offset);
         }
@@ -87,6 +94,53 @@ struct Bank {
 };
 
 float bf16(float x) { return ops::bf16_value(x); }
+
+// The sum of a call's pairs by CPU threads. `factors`: each expert's, or empty; `scales`: each
+// token's, or null.
+std::vector<unsigned long long> cpu_sum(const Family& f, const Bank& first, const Bank& down,
+                                        const ops::StqProductBanks& banks,
+                                        const std::vector<float>& factors, const float* scales,
+                                        const ops::StqExpertInput& columns,
+                                        const std::vector<std::int32_t>& ids, const float* weights) {
+    models::CpuExpertLayer layer;
+    layer.gate_up = first.formats.front();
+    layer.down    = down.formats.front();
+    for (const float s : factors) { layer.factors.insert(layer.factors.end(), {s, s}); }
+    layer.stq = models::StqCpuBases().experts(first.formats, down.formats, banks.input,
+                                              banks.middle, f.hidden, f.width);
+    ops::StqActivation formula = banks.activation;
+    formula.scales             = nullptr;
+    models::CpuExperts cpu({layer}, {f.hidden, f.width, f.top},
+                           {.formula = formula, .stq_token_scales = scales != nullptr});
+    if (!cpu.supports(0)) { throw std::runtime_error(f.name + ": no CPU form"); }
+    const int tokens  = int(ids.size()) / f.top;
+    const auto inputs = cpu_expert_inputs(
+        cpu.inputs(0, tokens, {.stq = columns, .weights = weights, .scales = scales}));
+
+    std::vector<std::int32_t> experts;
+    std::vector<std::vector<const std::byte*>> blobs;
+    for (std::int32_t e = 0; e < kExperts; ++e) {
+        if (std::ranges::find(ids, e) == ids.end()) { continue; }
+        const auto at       = std::size_t(e % kDistinct);
+        const auto* gate_up = reinterpret_cast<const std::byte*>(first.host[at].data());
+        const auto* rows    = reinterpret_cast<const std::byte*>(down.host[at].data());
+        experts.push_back(e);
+        blobs.push_back({gate_up, rows, gate_up + first.behind[at], rows + down.behind[at]});
+    }
+    std::vector<std::byte> products(cpu.product_bytes());
+    CpuSpinPool pool(3, false);
+    ExpertCpuProducts::Work work;
+    work.experts  = experts;
+    work.blobs    = blobs;
+    work.ids      = ids;
+    work.inputs   = inputs.data();
+    work.products = products.data();
+    work.pool     = &pool;
+    (void)cpu.compute(work);
+    std::vector<unsigned long long> sum(std::size_t(tokens) * f.hidden);
+    std::memcpy(sum.data(), products.data(), sum.size() * sizeof(sum[0]));
+    return sum;
+}
 
 // `values` into a buffer that the work before may still read.
 template <class T>
@@ -157,11 +211,14 @@ int run_case(std::mt19937& rng, const Family& f, int tokens, bool offsets) {
     banks.width      = f.width;
     banks.top        = f.top;
     banks.experts    = kExperts;
-    std::vector<float> scales;
-    if (f.kind == Kind::ClampedSwigluBf16 || f.kind == Kind::Situ) {
-        banks.activation.pairs_per_scale = f.kind == Kind::Situ ? 1 : f.top;
-        scales.resize(static_cast<std::size_t>(pairs / banks.activation.pairs_per_scale));
-        for (float& s : scales) { s = size(rng); }
+    std::vector<float> scales, factors; // the pairs' or tokens', and the experts'
+    if (f.kind == Kind::ClampedSwigluBf16) {
+        banks.activation.pairs_per_scale = f.top;
+        for (int t = 0; t < tokens; ++t) { scales.push_back(size(rng)); }
+    }
+    if (f.kind == Kind::Situ) {
+        for (int e = 0; e < kExperts; ++e) { factors.push_back(size(rng)); }
+        for (const std::int32_t e : ids) { scales.push_back(e < 0 ? 1 : factors[std::size_t(e)]); }
     }
     const DeviceBuffer d_scales = to_device(scales.empty() ? std::vector<float>(1) : scales);
     if (!scales.empty()) { banks.activation.scales = static_cast<const float*>(d_scales.p); }
@@ -281,6 +338,12 @@ int run_case(std::mt19937& rng, const Family& f, int tokens, bool offsets) {
         }
     }
     failures += own.verify_guards(name + " inputs") + turned.verify_guards(name + " middles");
+    if (!up_alone) {
+        const bool by_token = f.kind == Kind::ClampedSwigluBf16;
+        expect(cpu_sum(f, first, down, banks, factors, by_token ? scales.data() : nullptr, columns,
+                       ids, weights.data()) == want_sum,
+               "the CPU's sum");
+    }
     double largest = 0;
     for (std::size_t i = 0; i < values; ++i) {
         if (ids[i / std::size_t(f.hidden)] >= 0) {

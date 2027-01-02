@@ -54,7 +54,8 @@
 #include "core/weight.h"
 #include "largest_error.h"
 #include "models/inkling2/config.h"
-#include "models/inkling2/cpu_experts.h"
+#include "models/cpu_expert_inputs.h"
+#include "models/cpu_experts.h"
 #include "models/inkling2/kernels.h"
 #include "ops/common/device_route.h"
 #include "ops/common/situ.h"
@@ -2065,12 +2066,21 @@ void cpu_experts_case(const char* name, QType gate_up_type, QType down_type, boo
     sync("routed experts");
     const auto whole = download<unsigned long long>(d_fixed, sums);
 
-    mi::CpuExperts cpu({mi::CpuExpertLayer{gate_up_type, down_type, gu_row, down_row}},
-                       {scales ? gu_scales : std::vector<float>{}}, kHidden, kWidth, kTopK, 4.0f,
-                       25.0f);
-    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
-    d_xq.copy_to_host(inputs.data(), cpu.activation_bytes(tokens));
-    d_w.copy_to_host(inputs.data() + cpu.activation_bytes(tokens), cpu.weight_bytes(tokens));
+    models::CpuExpertLayer layer;
+    layer.gate_up           = gate_up_type;
+    layer.down              = down_type;
+    layer.gate_up_row_bytes = gu_row;
+    layer.down_row_bytes    = down_row;
+    if (scales) {
+        for (const float s : gu_scales) { layer.factors.insert(layer.factors.end(), {s, s}); }
+    }
+    models::CpuExperts cpu({layer}, {kHidden, kWidth, kTopK},
+                           {.formula = {.kind     = ops::StqActivation::Kind::Situ,
+                                        .limit    = 4.0f,
+                                        .up_limit = 25.0f}});
+    std::vector<std::byte> products(cpu.product_bytes());
+    const auto inputs = test::cpu_expert_inputs(
+        cpu.inputs(0, tokens, {.activation = d_xq.p, .weights = as<float>(d_w)}));
     const auto on_cpu = [&](const std::vector<std::int32_t>& experts) {
         std::vector<std::vector<const std::byte*>> blobs;
         for (const std::int32_t e : experts) {
