@@ -5165,7 +5165,7 @@
         "w4_cublas/q4_q5_gdn_input": [[511, "on"], [1000, ""], [1500, "on"]],
         "w4_cublas/q4_q5_gdn_input/a8": [[256, ""], [384, "on"], [2048, ""]]
     }},
-    {"hardware_class": "nvidia-rtx-5000-ada-generation-sm89", "multiprocessors": 100, "origin": "built in: RTX 5000 Ada Generation at 250 W, 2026-11-23; ternary small-T 33-64 columns at 250 W, 2026-11-28; two full calibrations with CUDA 13.4 at 250 W, 2026-12-24; gguf_moe_columns, gguf_vector, moe_stq_rows, nvfp4_cublas_int8, unified keys at 250 W, 2026-12-27", "template": "sm89-full",
+    {"hardware_class": "nvidia-rtx-5000-ada-generation-sm89", "multiprocessors": 100, "origin": "built in: RTX 5000 Ada Generation at 250 W, 2026-11-23; ternary small-T 33-64 columns at 250 W, 2026-11-28; two full calibrations with CUDA 13.4 at 250 W, 2026-12-24; gguf_moe_columns, gguf_vector, moe_stq_rows, nvfp4_cublas_int8, unified keys at 250 W, 2026-12-27; fp8_a8, moe_tcq_rows keys at 250 W with CUDA 12.9, 2027-01-02", "template": "sm89-full",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, "16x1x32"]],
         "attn_i8_small/h24/int8/w3": [[8192, "16x1x32"], [1048576, "8x2x32q"]],
@@ -5201,6 +5201,11 @@
         "attn_i8_small/h24/rk8v4/w8": [[65536, "12x1x32qe"], [1048576, ""]],
         "attn_pv_f16/decode": [[1, ""]],
         "attn_pv_f16/prompt": [[1, ""]],
+        "fp8_a8/add/5120x17408": [[128, ""], [192, "default"], [256, ""], [1024, "default"], [2048, ""]],
+        "fp8_a8/add/5120x6144": [[128, ""], [192, "default"], [256, ""], [384, "default"], [512, ""], [1024, "default"], [2048, ""]],
+        "fp8_a8/linear/14336x5120": [[64, "default"], [256, ""], [384, "default"], [2048, ""]],
+        "fp8_a8/linear/5120x17408": [[128, ""], [192, "default"], [512, ""], [1024, "default"], [2048, ""]],
+        "fp8_a8/linear/5120x6144": [[128, ""], [192, "default"], [2048, ""]],
         "gguf_grouped_columns/q5_k": [[3, ""], [8, "eight"]],
         "gguf_matrix/iq4_nl": [[129, ""], [4096, "async"]],
         "gguf_matrix/nvfp4": [[32, "async"], [65, ""], [128, "async"], [129, ""], [3072, "async"], [4096, ""]],
@@ -5258,6 +5263,7 @@
         "gguf_vector/q6_k": [[8, ""]],
         "moe_dense_rows/mxfp8": [[512, ""], [2048, "simt"], [16384, ""]],
         "moe_route/bf16/2560": [[5, ""], [8, "two_columns"]],
+        "moe_tcq_rows": [[16, ""], [32, "simt"], [16384, ""]],
         "nvfp4_cublas/6656x19968": [[1024, ""], [4096, "bf16"]],
         "nvfp4_cublas_int8/39936x6656": [[200, "off"], [4096, ""]],
         "nvfp4_cublas_int8/6656x19968": [[200, "off"], [776, ""], [1024, "on"], [4096, ""]],
