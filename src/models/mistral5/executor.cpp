@@ -1308,7 +1308,7 @@ struct Core : Products {
         image_floors.lower(slot, 0);
         sequence.held_at.reset();
         sequence.hold_wanted.reset();
-        CUDA_CHECK(cudaMemsetAsync(sequence.recurrence.p, 0, sequence.recurrence.bytes, stream));
+        clear_state(sequence.recurrence.p, sequence.recurrence.bytes, stream);
         if (next) { next->reset_sequence(slot, keep_pages); }
     }
 

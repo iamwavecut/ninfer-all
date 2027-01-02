@@ -6821,23 +6821,21 @@ struct Executor::Impl {
                 for (const auto& [data, bytes] : recurrent_regions(state)) {
                     // A recurrent state that is not backed is zeroed once it is (ensure_reach).
                     if (data != nullptr && backed(r, data, bytes)) {
-                        CUDA_CHECK(cudaMemsetAsync(data, 0, bytes, stream));
+                        clear_state(data, bytes, stream);
                     }
                 }
                 // Shared rows are written in full before scoring. Clearing the owner
                 // allocation here would also erase other sequences' live rows.
                 if (!state.paged_index && state.pooled.p != nullptr) {
-                    CUDA_CHECK(
-                        cudaMemsetAsync(state.pooled.p, 0, state.pooled.prefix_bytes(), stream));
+                    clear_state(state.pooled.p, state.pooled.prefix_bytes(), stream);
                 }
             });
         }
         if (mtp) {
             RankBinding bind(device, model.head_rank());
             const cudaStream_t stream = ranks[model.head_rank()].stream;
-            CUDA_CHECK(cudaMemsetAsync(sequence.mtp.pooled.p, 0, sequence.mtp.pooled.prefix_bytes(),
-                                       stream));
-            CUDA_CHECK(cudaMemsetAsync(sequence.mtp.tail.p, 0, sequence.mtp.tail.bytes, stream));
+            clear_state(sequence.mtp.pooled.p, sequence.mtp.pooled.prefix_bytes(), stream);
+            clear_state(sequence.mtp.tail.p, sequence.mtp.tail.bytes, stream);
         }
         forget_streamed_kv(sequence);
         reach_stale = true;

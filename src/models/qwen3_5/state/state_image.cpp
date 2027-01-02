@@ -560,14 +560,14 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, RankStreams streams) {
     const HoldingDeviceBinding bind(rank_devices_[0]);
     const cudaStream_t stream = streams[0];
     const Tensor hidden       = continuation_hidden_slot(slot);
-    CUDA_CHECK(cudaMemsetAsync(hidden.data, 0, hidden.bytes(), stream));
+    clear_state(hidden.data, hidden.bytes(), stream);
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
             const Tensor k                    = view.k.slice(3, slot, 1);
             const Tensor v                    = view.v.slice(3, slot, 1);
-            CUDA_CHECK(cudaMemsetAsync(k.data, 0, k.bytes(), stream));
-            CUDA_CHECK(cudaMemsetAsync(v.data, 0, v.bytes(), stream));
+            clear_state(k.data, k.bytes(), stream);
+            clear_state(v.data, v.bytes(), stream);
         }
     }
     // A sealed cache's edges need no reset: an attention call reads only rows its sequence wrote.

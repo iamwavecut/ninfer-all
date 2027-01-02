@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -859,6 +860,15 @@ void check_refused_queue() {
     } catch (const std::bad_alloc&) { thrown = true; } // what recovers from those recovers from it
     check(thrown && calls == 2 && cudaPeekAtLastError() == cudaSuccess,
           "a copy refused twice is reported, and the thread's last error is clear");
+    std::array<int, 4> state{1, 2, 3, 4};
+    void* device = nullptr;
+    check(cudaMalloc(&device, sizeof(state)) == cudaSuccess, "a small allocation");
+    ninfer::copy_image_run(device, state.data(), sizeof(state), false, stream);
+    ninfer::clear_state(device, 2 * sizeof(int), stream);
+    ninfer::copy_image_run(device, state.data(), sizeof(state), true, stream);
+    check(cudaStreamSynchronize(stream) == cudaSuccess && state == std::array<int, 4>{0, 0, 3, 4},
+          "a run of a state is cleared");
+    (void)cudaFree(device);
     (void)cudaStreamDestroy(stream);
 }
 
