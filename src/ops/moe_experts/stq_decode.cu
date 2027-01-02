@@ -282,13 +282,15 @@ up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs,
 
 // Block (x, y): rows [16 x, 16 x + 16) of the [gate; up] matrix of slot y's expert. The slots after
 // the pairs are the shared expert's, whose gate and up are matrices of their own. kC: 1 in a call
-// of one token, whose blocks take kOneBands bands, three of them on a multiprocessor (RTX
-// 4090: 14.6 us where one band and four blocks took 16.0).
+// of one token, whose blocks take kOneBands bands (RTX 4090: 14.6 us where one band and four blocks
+// a multiprocessor took 16.0). kFixedBits: the width of every expert of the layer, 0 where they
+// differ. Three blocks share a multiprocessor at every width: with two, a layer of several widths
+// took 4 to 10 % longer in calls of two to eight tokens (RTX 2080 Ti and 3090, up and down
+// together).
 constexpr int kOneBands = 2;
 
 template <int kC, int kFixedBits = 0>
-__global__ void __launch_bounds__(kUpWarps * 32, (kC == 1 || kFixedBits != 0) ? 3 : 2)
-    stq_decode_up_kernel(UpCall c) {
+__global__ void __launch_bounds__(kUpWarps * 32, 3) stq_decode_up_kernel(UpCall c) {
     ninfer::pdl::arch_enter();
     __shared__ int partial[kUpWarps][kColumns][kTile];
     __shared__ int pairs[kStqDecodeTokens], inputs[kStqDecodeTokens], count;
@@ -376,13 +378,20 @@ struct DownCall {
 };
 
 constexpr int kDownWarps = 16;
+// Blocks that share a multiprocessor in a layer of several widths, whose kernel needs more
+// registers than those of one width. Two spill below sm_120: one token took 90.6 us instead of 70.3
+// (RTX 2080 Ti) and 65.3 instead of 55.8 (RTX 3090). On an RTX 5070 one took 98 us instead of 92
+// for two tokens.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+constexpr int kMixedDownBlocks = 2;
+#else
+constexpr int kMixedDownBlocks = 1;
+#endif
 
 // Block x: rows [16 x, 16 x + 16) of the sum of every token. The warps share out the groups of
-// tiles of all experts; a group's sums join those of its pair in shared memory. A block has a
-// multiprocessor's registers to itself: beside a read-ahead lane two of them took 21.2 us, one
-// 14.8 (RTX 4090).
+// tiles of all experts; a group's sums join those of its pair in shared memory.
 template <int kTokens, int kFixedBits = 0>
-__global__ void __launch_bounds__(kDownWarps * 32, kFixedBits != 0 ? 2 : 1)
+__global__ void __launch_bounds__(kDownWarps * 32, kFixedBits != 0 ? 2 : kMixedDownBlocks)
     stq_decode_down_kernel(DownCall c) {
     ninfer::pdl::arch_enter();
     constexpr int kDG    = kGroup;
