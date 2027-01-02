@@ -31,7 +31,8 @@ def write_base(root: Path) -> dict[str, torch.Tensor]:
 
 def write_vector(path: Path, layers: range) -> dict[int, torch.Tensor]:
     generator = torch.Generator().manual_seed(11)
-    vectors = {i: 3 * torch.randn(WIDTH, generator=generator) for i in layers}
+    vectors = {i: 3 * torch.nn.functional.normalize(torch.randn(WIDTH, generator=generator), dim=0)
+               for i in layers}
     write_gguf(path, {"general.architecture": "controlvector"},
                [(f"direction.{i}", (WIDTH,), 0, v.numpy().tobytes()) for i, v in vectors.items()])
     return vectors
@@ -76,12 +77,31 @@ def test_refuses_directions_it_cannot_place(tmp_path: Path) -> None:
     write_vector(tmp_path / "far.gguf", range(4, LAYERS + 1))
     with pytest.raises(ValueError, match="is not a direction of a 5-layer model"):
         cv.convert(tmp_path / "far.gguf", tmp_path, 1.0, 2, tmp_path / "lora", None)
-    same = torch.ones(WIDTH).numpy().tobytes()
-    write_gguf(tmp_path / "same.gguf", {"general.architecture": "controlvector"},
-               [(f"direction.{i}", (WIDTH,), 0, same) for i in (2, 3)])
-    with pytest.raises(ValueError, match="linearly dependent"):
-        cv.convert(tmp_path / "same.gguf", tmp_path, 1.0, 2, tmp_path / "lora", None)
+    # Tundra reads the lengths as strengths, and a vector that adds has lengths of its own.
+    write_gguf(tmp_path / "lengths.gguf", {"general.architecture": "controlvector"},
+               [(f"direction.{i}", (WIDTH,), 0, (i * torch.ones(WIDTH)).numpy().tobytes())
+                for i in (2, 3)])
+    with pytest.raises(ValueError, match="a strength per layer"):
+        cv.convert(tmp_path / "lengths.gguf", tmp_path, 1.0, 2, tmp_path / "lora", None)
     write_vector(tmp_path / "v.gguf", range(2, LAYERS))
     with pytest.raises(ValueError, match="no direction adapter for this geometry"):
         cv.convert(tmp_path / "v.gguf", tmp_path, 1.0, 2, None, tmp_path / "d.gguf")
+    assert not (tmp_path / "lora").exists() and not (tmp_path / "d.gguf").exists()
+
+
+def test_a_repeated_direction_counts_once() -> None:
+    first, second = torch.eye(WIDTH).double()[:2]
+    edits = cv.bases({1: first, 2: first, 3: second}, LAYERS, 2)
+    for layer, expected in enumerate(([first, second],) * 3 + ([second], [])):
+        torch.testing.assert_close(
+            edits[layer], torch.stack(expected, 1).float() if expected else torch.zeros(WIDTH, 0))
+
+
+def test_writes_neither_file_when_the_weights_are_missing(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setitem(cv.MODELS, (LAYERS, WIDTH, EXPERTS), "toy")
+    write_base(tmp_path)
+    (tmp_path / "model.safetensors").unlink()
+    write_vector(tmp_path / "v.gguf", range(2, LAYERS))
+    with pytest.raises(ValueError, match="expected one of"):
+        cv.convert(tmp_path / "v.gguf", tmp_path, 1.0, 2, tmp_path / "lora", tmp_path / "d.gguf")
     assert not (tmp_path / "lora").exists() and not (tmp_path / "d.gguf").exists()

@@ -203,8 +203,8 @@ EngineOptions with_family_steering(EngineOptions options) {
         !runtime::is_inkling2_artifact(options.artifact_path) &&
         !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         throw std::invalid_argument("--lora applies to Qwen3_5ForCausalLM, "
-                                    "Qwen3_5MoeForCausalLM, Qwen4-35B-A3B, Inkling 2 Mini, "
-                                    "DeepSeek-V4.1-Flash, Mistral 5 and Muse Glimmer artifacts");
+                                    "Qwen3_5MoeForCausalLM, Qwen4-35B-A3B, Agnes-3.1-Flash, "
+                                    "Inkling 2 Mini, DeepSeek-V4.1-Flash, Mistral 5 and Muse Glimmer artifacts");
     }
     return options;
 }

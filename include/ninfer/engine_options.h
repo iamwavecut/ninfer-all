@@ -510,7 +510,8 @@ struct GraftSource {
 };
 
 // A GGUF adapter that removes residual directions. The ninfer.direction format stores a basis
-// and per-column strengths for Nano, Qwen4-35B-A3B, Inkling 2 Mini and DeepSeek-V4.1-Flash 1214.
+// and per-column strengths for Nano, Qwen4-35B-A3B, Agnes-3.1-Flash, Inkling 2 Mini and
+// DeepSeek-V4.1-Flash 1214.
 // The llama.cpp LoRA format on Qwen3.5-core uses one direction r, rank
 // one at every site, the same B = -r everywhere and A = r^T W, on the token embedding and on the
 // outputs of the layers that write the residual (attn_output, ssm_out, ffn_down), as abliteration

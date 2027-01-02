@@ -888,7 +888,7 @@ Draw sampled tokens by Gumbel-max over keyed noise, and the drafts of MTP-style 
 
 #### `--lora`
 
-Available on Qwen3.5-core, Mistral 5, [Qwen4-35B-A3B, Inkling 2 Mini, DeepSeek-V4.1-Flash 1214](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters) and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
+Available on Qwen3.5-core, Mistral 5, [Qwen4-35B-A3B, Agnes-3.1-Flash, Inkling 2 Mini, DeepSeek-V4.1-Flash 1214](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters) and [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer).
 
 `--lora FNAME[,...]`, `--lora-scaled FNAME:SCALE[,...]` · **Default** none
 
