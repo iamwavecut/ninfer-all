@@ -451,10 +451,10 @@ void test_dictated(const std::vector<std::string>& vocab) {
         R"("paid":{"type":"boolean"}},"required":["customer","items","paid"],)"
         R"("additionalProperties":false})";
     const auto next = [&](std::string_view answer, std::string_view drafts = {},
-                          std::size_t room = 64) {
+                          std::size_t room = 64, std::size_t least = 0) {
         auto state = compiler.compile({StructuredOutputKind::JsonSchema, schema});
         state->accept(bytes(answer));
-        const std::vector<TokenId> out = state->dictate(bytes(drafts), room);
+        const std::vector<TokenId> out = state->dictate(bytes(drafts), room, least);
         // Every draft is one the grammar admits, unless they came with the call.
         if (text(out) != drafts) { state->fork()->accept(out); }
         return text(out);
@@ -502,6 +502,11 @@ void test_dictated(const std::vector<std::string>& vocab) {
     // No more than there is room for.
     expect(next("{", {}, 5), R"("cust)");
     expect(next(R"({"customer": ")", R"(Ann", "total")", 7), R"(Ann", ")");
+    // Beside a drafter a text that makes too few drafts leaves the ones that came.
+    expect(next("{", {}, 64, 13), R"("customer": ")");
+    expect(next("{", {}, 64, 14), "");
+    expect(next(R"({"customer": ")", R"(Ann", "total": 3)", 64, 16), R"(Ann", "items": [)");
+    expect(next(R"({"customer": ")", R"(Ann", "total": 3)", 64, 17), R"(Ann", "total": 3)");
     // A compiler without a tokenizer, and a request with no grammar, leave the drafts alone.
     StructuredCompiler plain(vocab, {256});
     auto state = plain.compile({StructuredOutputKind::JsonSchema, schema});
