@@ -2053,8 +2053,11 @@ private:
                   std::span<const runtime::RoundBudget> budgets);
     // Moves the prepared prompt's ngram index and archive snapshot into an admitted request.
     static void take_ngram_index(RequestControl& request, PreparedPromptData& prompt);
+    // `alone`: the round holds no other lane, and a structured answer also drafts the text its
+    // grammar dictates.
     [[nodiscard]] NgramProposer::Match propose_ngram_one(std::uint32_t lane,
-                                                         const runtime::RoundBudget& budget);
+                                                         const runtime::RoundBudget& budget,
+                                                         bool alone);
     static void record_ngram_round(RequestControl& request, const NgramProposer::Match& match,
                                    std::uint32_t drafted, std::uint32_t accepted) noexcept;
     [[nodiscard]] runtime::BatchedGeneratedRound

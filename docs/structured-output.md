@@ -19,22 +19,40 @@ filled in parallel. Speculation is automatic: a constrained request verifies dra
 DFlash/DFlash2, a context lookup) while its masks take at most 4 ms, which the verification
 hides, and decodes without drafts while they cost more, resuming once they are cheap again.
 
-Where context lookup is the only source of drafts (Flint by default; DeepSeek-V4.1, Hy4-Flash,
-Inkling 2, Mistral 5 and Muse Glimmer under `--spec none --lookup-ngram N`), the engine also drafts
-what the grammar leaves no choice about: the names, colons and brackets of a schema's objects and the
-rest of an `enum` value, in the whitespace that the answer uses. They are verified like any draft, so
-the answer stays the one without them. An order of 12 items on an RTX 3090 (350 W, PCIe 4.0 x16,
-experts in RAM, one request, greedy, servers in the order ABBA), tok/s without and with them; every
-answer was the same, character for character:
+The engine also drafts what the grammar leaves no choice about: the names, colons and brackets of a
+schema's objects and the rest of an `enum` value, in the whitespace that the answer uses. They are
+verified like any draft. Where context lookup is the only source of drafts (Flint by default;
+DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 and Muse Glimmer under `--spec none --lookup-ngram N`),
+every structured request drafts them. Beside a draft model a request does while no other decodes,
+if the text makes at least twice as many drafts as the model proposes a round. That takes context
+lookup beside the model: `--ngram-draft-tokens` for the Qwen3.5 family, `--lookup-ngram` for the others.
+
+An order of 12 items on an RTX 3090 (350 W, PCIe 4.0 x16, greedy, servers in the order ABBA), tok/s without and with them. Without a draft model, experts in RAM:
 
 | | Flint UD-Q4_K_XL | Mistral 5 Nano OrbitQuant STQ 3-bit, `--spec none --lookup-ngram 8` |
 |---|---:|---:|
-| a JSON schema in `response_format` | 192 → 274 | 110 → 149 |
-| the same schema in the prompt too | 174 → 259 | 115 → 165 |
+| a JSON schema in `response_format` | 192 → 275 | 103 → 140 |
+| the same schema in the prompt too | 174 → 258 | 109 → 159 |
+| in the prompt with a request for indented lines | 216 → 302 | 113 → 166 |
+| four such orders at once | 384 → 487 | 265 → 292 |
 | a required tool without `strict`, whose arguments are free | 212 → 212 | 117 → 117 |
 | the same tool with `strict: true` | Flint has no strict tools | 117 → 163 |
 
-Beside a draft model they gained nothing, so a server with one does not make them.
+The rows with a tool ran on a server for one request, the others on one for four.
+
+Beside a draft model, one request:
+
+| | in `response_format` | in the prompt too | indented |
+|---|---:|---:|---:|
+| Qwen3.8-27B INT8, `--spec mtp --draft-tokens 3` | 129 → 144 | 128 → 151 | 133 → 150 |
+| the same, `--spec dflash2 --draft-tokens 7` | 180 → 180 | 171 → 172 | 173 → 173 |
+| Gemma 4 26B QAT, `--spec mtp --draft-tokens 3 --lookup-ngram 8` | 375 → 389 | 361 → 373 | 365 → 373 |
+| Mistral 5 Nano, its default two MTP drafts | 142 → 140 | 165 → 168 | 171 → 176 |
+| Qwen4-35B-A3B OrbitQuant STQ 3-bit, `--spec mtp --draft-tokens 3` | 277 → 276 | 260 → 260 | 335 → 335 |
+
+Answers on one line, as Qwen4-35B-A3B writes them, leave too few tokens between two values to take
+the drafter's place. Every answer to one request was the same with and without, character for character, except two of
+Qwen3.8-27B's with MTP, which also differ between `--spec mtp` and `--spec dflash2`.
 
 A costly mask holds only its own request. The other families' Engines run the decode step
 without it: the row keeps its logits and samples once the mask is ready, while the other requests

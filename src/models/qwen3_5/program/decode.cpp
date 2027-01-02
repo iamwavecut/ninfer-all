@@ -387,7 +387,7 @@ ProgramImpl::propose_ngram(std::span<const std::uint32_t> lanes,
         if (lanes[row] >= max_concurrency) {
             throw std::invalid_argument("ngram lane is out of range");
         }
-        matches[row] = propose_ngram_one(lanes[row], budgets[row]);
+        matches[row] = propose_ngram_one(lanes[row], budgets[row], lanes.size() == 1);
     }
     return matches;
 }
@@ -402,7 +402,8 @@ void ProgramImpl::take_ngram_index(RequestControl& request, PreparedPromptData& 
 }
 
 NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
-                                                    const runtime::RoundBudget& budget) {
+                                                    const runtime::RoundBudget& budget,
+                                                    bool alone) {
     auto& request        = requests[lane];
     const auto& sequence = active_sequence(lane);
     const auto& ledger   = sequence.ledger;
@@ -461,6 +462,14 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
         if (!rows.empty() && (rows.size() > match.tokens.size() || !same_table)) {
             match        = {};
             match.tokens = std::move(rows);
+        }
+    }
+    if (alone && request.grammar) {
+        auto dictated = request.grammar->dictate(match.tokens, maximum,
+                                                 text::GrammarState::least_beside(draft_window));
+        if (dictated != match.tokens) {
+            match        = {};
+            match.tokens = std::move(dictated);
         }
     }
     // A cursor is only a candidate. Next round rechecks it against committed ledger

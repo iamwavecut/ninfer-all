@@ -601,9 +601,10 @@ std::size_t whole_characters(std::string_view text) {
 
 } // namespace
 
-std::vector<TokenId> GrammarState::dictate(std::span<const TokenId> drafts,
-                                           std::size_t room) const {
-    std::vector<TokenId> out(drafts.begin(), drafts.begin() + std::min(room, drafts.size()));
+std::vector<TokenId> GrammarState::dictate(std::span<const TokenId> drafts, std::size_t room,
+                                           std::size_t least) const {
+    drafts = drafts.first(std::min(room, drafts.size()));
+    std::vector<TokenId> out(drafts.begin(), drafts.end());
     if (!impl_->matcher || !impl_->encode || impl_->matcher->IsTerminated()) { return out; }
     xgrammar::GrammarMatcher matcher = impl_->matcher->Fork();
     std::string text                 = impl_->written;
@@ -632,6 +633,7 @@ std::vector<TokenId> GrammarState::dictate(std::span<const TokenId> drafts,
         }
         out.push_back(token);
     }
+    if (out.size() < least) { out.assign(drafts.begin(), drafts.end()); }
     return out;
 }
 

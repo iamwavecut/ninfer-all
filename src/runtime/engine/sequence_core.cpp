@@ -3278,11 +3278,11 @@ struct SequenceCore<Instance>::Impl {
                     found = 0;
                 }
                 proposal.resize(found);
-                // Without a drafter a structured answer also drafts the text its grammar dictates.
-                // Beside one that gained nothing: a schema's names and punctuation are what a
-                // drafter gets right anyway.
-                if (model_drafts == 0 && request->constrained) {
-                    proposal = request->output.grammar_state()->dictate(proposal, room);
+                // A structured answer also drafts the text its grammar dictates; beside a drafter
+                // while it decodes alone (GrammarState::least_beside).
+                if (request->constrained && (model_drafts == 0 || decoding == 1)) {
+                    proposal = request->output.grammar_state()->dictate(
+                        proposal, room, text::GrammarState::least_beside(model_drafts));
                 }
                 if (!proposal.empty()) {
                     proposals.push_back(std::move(proposal));

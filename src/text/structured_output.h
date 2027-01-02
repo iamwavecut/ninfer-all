@@ -81,9 +81,18 @@ public:
     // stand as they are; where there are none, or from the first one it rejects, comes the text it
     // leaves no choice about, in the whitespace this answer has used in the same place.
     // Verification decides as about any draft. Returns `drafts` cut to `room` where nothing is
-    // dictated or the compiler has no tokenizer.
-    [[nodiscard]] std::vector<TokenId> dictate(std::span<const TokenId> drafts,
-                                               std::size_t room) const;
+    // dictated, where that would make fewer than `least` drafts, or the compiler has no tokenizer.
+    [[nodiscard]] std::vector<TokenId> dictate(std::span<const TokenId> drafts, std::size_t room,
+                                               std::size_t least = 0) const;
+    // The least for a request that decodes alone beside a drafter of up to `drafts` tokens a round.
+    // The dictated text takes the drafter's place in the round, and a drafter gets short names
+    // right itself. Measured on an RTX 3090 beside three MTP drafts of Qwen3.8-27B: three tokens
+    // or more cost 9 %, six or more gained 11 %, and with four requests, whose round takes the
+    // width of its longest row, they cost 18 %.
+    [[nodiscard]] static constexpr std::size_t least_beside(std::uint32_t drafts) noexcept {
+        return std::size_t{2} * drafts;
+    }
+
 private:
     struct Impl;
     explicit GrammarState(std::unique_ptr<Impl> impl);
