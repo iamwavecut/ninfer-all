@@ -50,6 +50,7 @@ class GrammarFunctor {
       for (int i = 0; i < static_cast<int>(base_grammar_->NumRules()); ++i) {
         auto rule = base_grammar_->GetRule(i);
         cur_rule_name_ = rule.name;
+        cur_rule_id_ = i;
         VisitExpr(rule.body_expr_id);
         VisitLookaheadAssertion(rule.lookahead_assertion_id);
       }
@@ -65,6 +66,7 @@ class GrammarFunctor {
       for (int i = 0; i < static_cast<int>(base_grammar_->NumRules()); ++i) {
         auto rule = base_grammar_->GetRule(i);
         cur_rule_name_ = rule.name;
+        cur_rule_id_ = i;
         auto new_body_expr_id = VisitExpr(rule.body_expr_id);
         builder_->UpdateRuleBody(i, new_body_expr_id);
         // Handle lookahead assertion
@@ -270,6 +272,9 @@ class GrammarFunctor {
 
   /*! \brief The name of the current rule being visited. */
   std::string cur_rule_name_;
+
+  /*! \brief NInfer: the id of the rule being visited. */
+  int32_t cur_rule_id_ = -1;
 };
 
 /*!

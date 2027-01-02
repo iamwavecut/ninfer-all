@@ -107,6 +107,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [LuckyKo/ninfer-all](https://github.com/LuckyKo/ninfer-all) (LuckyKo) | prompt chunks that overlap the pipeline stages, adapted to every family with stages, to any number of cards and to drafters and images; page-locked staging of session saves and the restore into a full pool |
 | [dictatenimrod-bot/ninferno](https://github.com/dictatenimrod-bot/ninferno) (nimrod) | the Tesla V100's decode attention over `int8`, `rk8v4` and `rk4v4` keys and values, decoded without branches and with less code in flight |
 | [Brontir/NInferno](https://github.com/Brontir/NInferno/pull/2659) by [Brontir](https://github.com/Brontir) | The idea of drafting the text that a JSON schema dictates ([#1850](https://github.com/iamwavecut/ninfer-all/pull/1850)) |
+| [Brontir/NInferno](https://github.com/Brontir/NInferno/pull/2667) by [Brontir](https://github.com/Brontir) | The idea of one class for a choice between characters in grammars ([#1860](https://github.com/iamwavecut/ninfer-all/pull/1860)) |
 
 ## Pull requests to Neroued/ninfer ported here
 

@@ -8,6 +8,7 @@
 
 #include <xgrammar/xgrammar.h>
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <cstdint>
@@ -20,6 +21,8 @@
 #include <string>
 #include <tuple>
 #include <unordered_set>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "compiled_grammar_impl.h"
@@ -232,7 +235,79 @@ class SingleElementExprEliminator : public GrammarMutator {
     if (choice_ids.size() == 1) {
       return choice_ids[0];
     }
+    if (const auto characters = MergeCharacters(choice_ids)) {
+      return *characters;
+    }
     return builder_->AddChoices(choice_ids);
+  }
+
+  /*!
+   * \brief NInfer (after Brontir/NInferno#2667): a choice between single characters and character
+   * classes, `(.|\n)`, is one class. As a choice it would be a rule of its own, which every token of
+   * several characters leaves and enters again.
+   * \return The class, or nullopt when an alternative is anything else.
+   */
+  std::optional<int32_t> MergeCharacters(const std::vector<int32_t>& choice_ids) {
+    constexpr int32_t kLastCodepoint = 0x10FFFF;
+    using Ranges = std::vector<std::pair<int32_t, int32_t>>;
+    const auto normalize = [](Ranges* ranges) {
+      std::sort(ranges->begin(), ranges->end());
+      size_t kept = 0;
+      for (size_t i = 1; i < ranges->size(); ++i) {
+        if ((*ranges)[i].first <= (*ranges)[kept].second + 1) {
+          (*ranges)[kept].second = std::max((*ranges)[kept].second, (*ranges)[i].second);
+        } else {
+          (*ranges)[++kept] = (*ranges)[i];
+        }
+      }
+      if (!ranges->empty()) ranges->resize(kept + 1);
+    };
+    const auto complement = [&](const Ranges& ranges) {
+      Ranges gaps;
+      int32_t next = 0;
+      for (const auto& [lower, upper] : ranges) {
+        if (lower > next) gaps.emplace_back(next, lower - 1);
+        next = upper + 1;
+      }
+      if (next <= kLastCodepoint) gaps.emplace_back(next, kLastCodepoint);
+      return gaps;
+    };
+    Ranges characters;
+    bool any_negative = false;
+    for (int32_t id : choice_ids) {
+      const auto& expr = builder_->GetGrammarExpr(id);
+      if (expr.type == GrammarExprType::kCharacterClass) {
+        Ranges own;
+        for (int i = 1; i + 1 < expr.size(); i += 2) own.emplace_back(expr[i], expr[i + 1]);
+        normalize(&own);
+        if (expr[0]) {
+          any_negative = true;
+          own = complement(own);
+        }
+        characters.insert(characters.end(), own.begin(), own.end());
+      } else if (expr.type == GrammarExprType::kByteString) {
+        std::string bytes;
+        for (int32_t byte : expr) bytes.push_back(static_cast<char>(byte));
+        // A NUL would end the parse below.
+        if (bytes.empty() || bytes.size() > 4 || bytes.find('\0') != std::string::npos) {
+          return std::nullopt;
+        }
+        const auto codepoints = ParseUTF8(bytes.c_str(), false);
+        if (codepoints.size() != 1 || codepoints[0] < 0) return std::nullopt;
+        characters.emplace_back(codepoints[0], codepoints[0]);
+      } else {
+        return std::nullopt;
+      }
+    }
+    normalize(&characters);
+    // Beside a negated class what is left out is the shorter list; an empty one is every character.
+    const Ranges excluded = complement(characters);
+    const bool negative = any_negative && !excluded.empty();
+    std::vector<GrammarBuilder::CharacterClassElement> elements;
+    for (const auto& [lower, upper] : negative ? excluded : characters) {
+      elements.push_back({lower, upper});
+    }
+    return builder_->AddCharacterClass(elements, negative);
   }
 
   int32_t VisitCharacterClass(const GrammarExpr& grammar_expr) final {
@@ -1451,38 +1526,25 @@ void GrammarFSMBuilderImpl::BuildNegativeCharacterClass(
       expr.type == ExprType::kCharacterClass || expr.type == ExprType::kCharacterClassStar
   );
   XGRAMMAR_DCHECK(expr[0]);  // Negative character class should be true.
-  std::bitset<128> char_set;
-  for (int i = 1; i < static_cast<int>(expr.size()); i += 2) {
-    uint8_t byte_min = static_cast<uint8_t>(expr[i]);
-    uint8_t byte_max = static_cast<uint8_t>(expr[i + 1]);
-    if (byte_max > 128) {
-      XGRAMMAR_LOG(WARNING) << "Negative Character class contains byte greater than 127, "
-                            << "clamping to 127.";
-      byte_max = 127;
-    }
-    for (uint8_t j = byte_min; j <= byte_max; ++j) {
-      char_set.set(j);
-    }
+  // NInfer: the characters between the excluded ranges, whatever their length in UTF-8.
+  std::vector<std::pair<int32_t, int32_t>> excluded;
+  for (int i = 1; i + 1 < static_cast<int>(expr.size()); i += 2) {
+    excluded.emplace_back(expr[i], expr[i + 1]);
   }
-
-  int left_bound = -1;
-  for (int i = 0; i < 128; ++i) {
-    if (!char_set[i]) {
-      left_bound = i;
-      int right_bound = i + 1;
-      while (right_bound < 128 && !char_set[right_bound]) {
-        right_bound++;
-      }
-      target_fsm_.AddEdge(
-          start_state,
-          end_state,
-          static_cast<uint8_t>(left_bound),
-          static_cast<uint8_t>(right_bound - 1)
-      );
-      i = right_bound;
-    }
+  std::sort(excluded.begin(), excluded.end());
+  constexpr int32_t kLastCodepoint = 0x10FFFF;
+  const auto add = [&](int32_t lower, int32_t upper) {
+    if (lower > upper) return;
+    AddCharacterRange(
+        start_state, end_state, CodepointToPackedUTF8(lower), CodepointToPackedUTF8(upper)
+    );
+  };
+  int32_t next = 0;
+  for (const auto& [lower, upper] : excluded) {
+    add(next, lower - 1);
+    next = std::max(next, upper + 1);
   }
-  AddCharacterRange(start_state, end_state, kMin2BytesUnicode, kMax4BytesUnicode);
+  add(next, kLastCodepoint);
 }
 
 void GrammarFSMBuilderImpl::AddCharacterClassTransitions(
@@ -1991,8 +2053,12 @@ Result<FSMWithStartEnd> GrammarFSMBuilderImpl::Regex(const std::string& regex, b
 
 class RepetitionRangeExpanderImpl : public GrammarMutator {
  public:
-  using GrammarMutator::Apply;
   using GrammarMutator::GrammarMutator;
+
+  Grammar Apply(const Grammar& grammar) final {
+    final_rules_ = FindFinalRules(grammar);
+    return GrammarMutator::Apply(grammar);
+  }
 
  private:
   int32_t VisitRepeat(const GrammarExpr& grammar_expr) final {
@@ -2003,23 +2069,23 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
   }
 
   /*!
-   * \brief NInfer (XGrammar upstream, generalized in Neroued/ninfer 0a8530d44): record the byte
-   * that follows each repetition, for TryCountedRepeat, and move a repetition kept as a counted
+   * \brief NInfer (XGrammar upstream, generalized in Neroued/ninfer 0a8530d44): record the bytes
+   * that can follow each repetition, for TryCountedRepeat, and move a repetition kept as a counted
    * repeat edge into a rule of its own.
    */
   int32_t VisitSequence(const GrammarExpr& grammar_expr) final {
+    const bool ends_text = final_rules_[cur_rule_id_] && !in_lookahead_;
     std::vector<int32_t> sequence_ids;
     for (int i = 0; i < grammar_expr.size(); ++i) {
-      follow_byte_ = std::nullopt;
+      follow_bytes_ = std::nullopt;
       counted_repetition_ = false;
       const bool is_repeat = base_grammar_->GetGrammarExpr(grammar_expr[i]).type ==
                              GrammarBuilder::GrammarExprType::kRepeat;
-      if (is_repeat && i + 1 < grammar_expr.size()) {
-        const auto& next_expr = base_grammar_->GetGrammarExpr(grammar_expr[i + 1]);
-        if (next_expr.type == GrammarBuilder::GrammarExprType::kByteString &&
-            next_expr.size() > 0) {
-          follow_byte_ = static_cast<uint8_t>(next_expr[0]);
-        }
+      const bool is_last = i + 1 == grammar_expr.size();
+      if (is_repeat && !is_last) {
+        follow_bytes_ = FirstBytes(base_grammar_->GetGrammarExpr(grammar_expr[i + 1]));
+      } else if (is_repeat && ends_text) {
+        follow_bytes_ = std::bitset<256>(); // the text ends with the repetition
       }
       const int32_t element_id = VisitExpr(grammar_expr[i]);
       if (!is_repeat || !counted_repetition_) {
@@ -2029,25 +2095,56 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
       // The parser returns to the source state of a repeat edge after every repetition, so that
       // state may have no other outgoing edge (see EarleyParser::Complete). Here the FSM could
       // merge it with the other alternatives or the preceding elements of this sequence. In a rule
-      // of its own the edge leaves the rule's start state alone. The byte string after the
-      // repetition goes into that rule too, so the edge's target still has the byte edges
+      // of its own the edge leaves the rule's start state alone. The characters after the
+      // repetition go into that rule too, so the edge's target still has the byte edges
       // PopulateRepeatMasks looks for.
       counted_repetition_ = false;
-      const int32_t follow_id = VisitExpr(grammar_expr[i + 1]);
+      std::vector<int32_t> counted_ids{element_id};
+      if (!is_last) counted_ids.push_back(VisitExpr(grammar_expr[++i]));
       const int32_t counted_rule_id = builder_->AddRuleWithHint(
-          cur_rule_name_ + "_counted",
-          builder_->AddChoices({builder_->AddSequence({element_id, follow_id})})
+          cur_rule_name_ + "_counted", builder_->AddChoices({builder_->AddSequence(counted_ids)})
       );
       sequence_ids.push_back(builder_->AddRuleRef(counted_rule_id));
-      ++i;
     }
-    follow_byte_ = std::nullopt;
+    follow_bytes_ = std::nullopt;
     return builder_->AddSequence(sequence_ids);
   }
 
+  int32_t VisitLookaheadAssertion(int32_t lookahead_assertion_id) final {
+    in_lookahead_ = true;
+    const int32_t visited = GrammarMutator::VisitLookaheadAssertion(lookahead_assertion_id);
+    in_lookahead_ = false;
+    return visited;
+  }
+
+  /*!
+   * \brief The bytes that can start a byte string or a character class, nullopt for anything else.
+   */
+  static std::optional<std::bitset<256>> FirstBytes(const GrammarExpr& expr) {
+    std::bitset<256> bytes;
+    if (expr.type == GrammarExprType::kByteString) {
+      if (expr.size() == 0) return std::nullopt;
+      bytes.set(static_cast<uint8_t>(expr[0]));
+      return bytes;
+    }
+    if (expr.type != GrammarExprType::kCharacterClass) return std::nullopt;
+    const auto fsm = GrammarFSMBuilder::CharacterClass(expr);
+    for (const auto& edge : fsm.GetFsm().GetEdges(fsm.GetStart())) {
+      if (!edge.IsCharRange() || edge.max > 0xFF) return std::nullopt;
+      for (int byte = edge.min; byte <= edge.max; ++byte) bytes.set(byte);
+    }
+    return bytes;
+  }
+
+  /*!
+   * \brief The rules with whose end the whole text ends: the root, and rules that only end other
+   * such rules. The greatest such set, so right recursion stays in it.
+   */
+  static std::vector<bool> FindFinalRules(const Grammar& grammar);
+
   /*!
    * \brief NInfer: keep a repetition as one counted repeat edge when its unit is a deterministic,
-   * prefix-free byte language that the byte after it cannot start, so the matcher decides most
+   * prefix-free byte language that nothing after it can start, so the matcher decides most
    * tokens inside it from the repetitions left (PopulateRepeatMasks). Returns the repeat
    * expression, or nullopt to expand the repetition as before.
    */
@@ -2076,8 +2173,10 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
     return *has_lazy_rules_;
   }
 
-  /*! \brief The first byte of the sequence element after the repetition being visited. */
-  std::optional<uint8_t> follow_byte_;
+  /*! \brief The bytes that can follow the repetition being visited; nullopt when unknown. */
+  std::optional<std::bitset<256>> follow_bytes_;
+  std::vector<bool> final_rules_;
+  bool in_lookahead_ = false;
   /*! \brief Set by HandleRepetitionRange when it keeps the repetition as a counted repeat edge. */
   bool counted_repetition_ = false;
   std::optional<bool> has_char_budget_rules_;
@@ -2139,12 +2238,79 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
 
 /****************** Repetition range helpers ******************/
 
+std::vector<bool> RepetitionRangeExpanderImpl::FindFinalRules(const Grammar& grammar) {
+  const int32_t num_rules = grammar->NumRules();
+  std::vector<bool> is_final(num_rules, true);
+  // The rules that end each rule's text, and those with something after them.
+  std::vector<std::vector<int32_t>> ending(num_rules);
+  auto visit = [&](auto&& self, int32_t rule_id, int32_t expr_id, bool at_end) -> void {
+    const auto expr = grammar->GetGrammarExpr(expr_id);
+    switch (expr.type) {
+      case GrammarExprType::kChoices:
+        for (int32_t child : expr) self(self, rule_id, child, at_end);
+        break;
+      case GrammarExprType::kSequence:
+        for (int i = 0; i < expr.size(); ++i) {
+          self(self, rule_id, expr[i], at_end && i + 1 == expr.size());
+        }
+        break;
+      case GrammarExprType::kRuleRef:
+        if (at_end) {
+          ending[rule_id].push_back(expr[0]);
+        } else {
+          is_final[expr[0]] = false;
+        }
+        break;
+      case GrammarExprType::kRepeat:
+        is_final[expr[0]] = false;
+        break;
+      case GrammarExprType::kTagDispatch:
+        for (const auto& [trigger, ref] : grammar->GetTagDispatch(expr).tag_rule_pairs) {
+          is_final[ref] = false;
+        }
+        break;
+      case GrammarExprType::kTokenTagDispatch:
+        for (const auto& [token, ref] : grammar->GetTokenTagDispatch(expr).trigger_rule_pairs) {
+          is_final[ref] = false;
+        }
+        break;
+      default:
+        break;
+    }
+  };
+  for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
+    const auto& rule = grammar->GetRule(rule_id);
+    visit(visit, rule_id, rule.body_expr_id, true);
+    if (rule.lookahead_assertion_id != -1) {
+      visit(visit, rule_id, rule.lookahead_assertion_id, false);
+    }
+    if (const auto* suffix_stop_info = grammar->GetSuffixStopInfo(rule_id)) {
+      for (int32_t ref : {suffix_stop_info->body_rule_id, suffix_stop_info->marker_rule_id}) {
+        if (ref >= 0) is_final[ref] = false;
+      }
+    }
+  }
+  std::vector<int32_t> followed;
+  for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
+    if (!is_final[rule_id]) followed.push_back(rule_id);
+  }
+  for (size_t i = 0; i < followed.size(); ++i) {
+    for (int32_t ref : ending[followed[i]]) {
+      if (is_final[ref]) {
+        is_final[ref] = false;
+        followed.push_back(ref);
+      }
+    }
+  }
+  return is_final;
+}
+
 std::optional<int32_t> RepetitionRangeExpanderImpl::TryCountedRepeat(
     int32_t rule_id, int64_t lower, int64_t upper
 ) {
   // The matcher never takes the fast path under character budgets, and the lazy body flattener
   // flattens the expansion but not a counted edge.
-  if (upper == 0 || !follow_byte_.has_value() || HasCharBudgetRules() ||
+  if (upper == 0 || !follow_bytes_.has_value() || HasCharBudgetRules() ||
       ((lower != 0 || upper == -1) && HasLazyRules())) {
     return std::nullopt;
   }
@@ -2186,13 +2352,13 @@ std::optional<int32_t> RepetitionRangeExpanderImpl::TryCountedRepeat(
   auto unit = NormalizeRepetitionUnit(*fsm);
   if (!unit) return std::nullopt;
   const auto first_bytes = RepetitionUnitFirstBytes(unit->ToCompact());
-  if (!first_bytes || (*first_bytes)[*follow_byte_]) return std::nullopt;
+  if (!first_bytes || (*first_bytes & *follow_bytes_).any()) return std::nullopt;
 
   auto [it, inserted] = counted_body_rule_ids_.try_emplace(std::move(key), -1);
   if (inserted) {
-    const auto follow = follow_byte_;
+    const auto follow = follow_bytes_;
     const int32_t body = VisitExpr(rule.body_expr_id);
-    follow_byte_ = follow;
+    follow_bytes_ = follow;
     it->second = builder_->AddRuleWithHint(cur_rule_name_ + "_repeat", body);
   }
   return builder_->AddRepeat(
