@@ -323,7 +323,15 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                 }
             }
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (NT >= kWarps) {
+            __syncwarp();
+        } else {
+            __syncthreads();
+        }
+#else
         __syncthreads();
+#endif
 
         // Each value tile reads only its own R columns, so R can become Delta in place.
 #pragma unroll
@@ -335,7 +343,15 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             store_vec(sm.delta + value_index<DV>(g, col), make_float2(delta[0], delta[1]));
             store_vec(sm.delta + value_index<DV>(g + 8, col), make_float2(delta[2], delta[3]));
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (NT >= kWarps) {
+            __syncwarp();
+        } else {
+            __syncthreads();
+        }
+#else
         __syncthreads();
+#endif
 
         if constexpr (NT >= kWarps) {
 #pragma unroll
