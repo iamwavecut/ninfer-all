@@ -554,9 +554,13 @@ std::string dictated(xgrammar::GrammarMatcher& matcher, std::string text, std::s
             if (!matcher.AcceptString(next)) { break; }
             next += matcher.FindJumpForwardString();
             matcher.Rollback(1);
-            if (text.empty() || kSpace.find(text.back()) == std::string_view::npos) {
-                next.insert(0, joint(text, next, made));
-            }
+            // A token may end inside the whitespace, as one of a comma and a newline does: what is
+            // left of it follows, if the answer's whitespace begins like the usual one.
+            const std::string_view whole = text;
+            const std::string_view said  = whole.substr(0, whole.find_last_not_of(kSpace) + 1);
+            const std::string_view begun = whole.substr(said.size());
+            const std::string_view usual = joint(said, next, made);
+            if (usual.starts_with(begun)) { next.insert(0, usual.substr(begun.size())); }
         }
         if (!matcher.AcceptString(next)) { break; }
         ++accepted;
