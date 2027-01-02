@@ -279,10 +279,11 @@ For Muse Glimmer use its [separate converter](#lora-adapters-on-muse-glimmer).
 Tundra's control vectors can project instead of add (`--cvec-mode project`): after layer l every
 residual stream h becomes `h - s (h · v_l) v_l`. No LoRA repeats that in Qwen4 models, because the
 hyper-connections between that point and the next layer's matrices mix four streams with gates
-computed from the input. `tools.convert.control_vector_lora` makes the nearest edit of the matrices
-that write the residual: each write y becomes `y - s V (Vᵀ y)`, where V is an orthonormal basis of
-the first `--span` directions (1 to 4) that the write meets, those of its own layer and the layers
-after it.
+computed from the input. `tools.convert.control_vector_lora` edits the matrices that write the
+residual instead, in each layer's attention or DeltaNet and its experts: each output y becomes
+`y - s V (Vᵀ y)`, where V is an orthonormal basis of the first `--span` directions (1 to 4) that y
+meets, those of its own layer and the layers after it. The token embedding and the n-gram input stay
+as they are.
 
 ```bash
 python3.11 -m tools.convert.control_vector_lora \
@@ -297,8 +298,10 @@ python3.11 -m tools.convert.control_vector_lora \
   expert and the routed experts. Its A matrices are computed from the release's safetensors, so it
   belongs to that checkpoint. Merge it with PEFT or
   [while the checkpoint converts](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#merge-a-lora-adapter).
-- `--strength 1` removes the directions from every write, and a larger value reverses them (1.5 by
+- `--strength 1` removes the directions from each output, and a larger value reverses them (1.5 by
   default). A request scales the direction file further with `"lora": [{"id": 0, "scale": 0.5}]`.
+- The vectors must have one length, which `--strength` replaces. The converter refuses a file whose
+  vectors differ in length: it holds a vector that adds, or a strength per layer.
 
 The file that alesha-pro publishes for
 [Agnes-3.1-Flash](https://huggingface.co/alesha-pro/Agnes-3.1-Flash-FROST-Uncensored-GGUF) holds 44
@@ -314,6 +317,18 @@ adapter did what the projection itself does in a test build that repeats Tundra'
 | Right answers, 100 GSM8K problems | 95 | 95 | not measured |
 | Perplexity, `ninfer-ppl-1m-v1 --quick` | 4.375 | 4.423 | 4.432 |
 
-A refusal is an answer whose first 64 tokens decline by their wording. At request scale 2/3, which
+A refusal is an answer whose first 64 tokens decline by their wording. The LoRA merged during the
+conversion of the release's safetensors gave 1, 2 and 0 refusals on the same prompts:
+
+```bash
+python3.11 -m tools.convert --model models/Agnes-3.1-Flash --recipe qwen3_8_flash_next \
+  --components text,mtp --source lora=agnes-lora \
+  --source ngram=models/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --device cuda --rows-per-chunk 65536 --name agnes-3.1-flash-uncensored --proposal \
+  --out models/Agnes-3.1-Flash-Uncensored-Q4-ninfer-v3.ninfer
+```
+
+It takes the n-gram table's digest from that GGUF and runs with any [published table](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)
+of Qwen4-35B-A3B (`--ngram-table`). At request scale 2/3 of the direction file, which
 only removes the directions, 5 AdvBench and 15 harmful JailbreakBench prompts were still refused.
-With one direction a write instead of three, strength 2 left 27 and 46 refusals.
+With one direction an output instead of three, strength 2 left 27 and 46 refusals.

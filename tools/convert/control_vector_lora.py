@@ -3,9 +3,10 @@
 Tundra's control vectors can project instead of add (`--cvec-mode project`): they run
 h <- h - s (h . v_l) v_l on every residual stream after layer l. A LoRA cannot repeat that: between
 the stream and the next layer's matrices, Qwen4's hyper-connections mix four streams with gates
-computed from the input. The nearest edit keeps the directions out of the stream in the first place:
-each write y becomes y - s V (V^T y), where V spans the first `span` directions that the write
-meets, those of its own layer and the layers after it.
+computed from the input. This edit keeps the directions out of what the layers add to the stream:
+each output y of a mixer or an expert becomes y - s V (V^T y), where V spans the first `span`
+independent directions that y meets, those of its own layer and the layers after it. The token
+embedding and the n-gram input stay as they are.
 
 Two files come out, of the same edit:
 
@@ -40,8 +41,10 @@ _EXPERTS = "mlp.experts"
 
 
 def read_directions(path: Path, layers: int, width: int) -> dict[int, torch.Tensor]:
-    """The file's `direction.N` tensors as FP64 unit vectors."""
+    """The file's `direction.N` tensors as FP64 unit vectors. Tundra reads a vector's length as its
+    layer's strength; one strength serves every layer here, so the lengths must agree."""
     out = {}
+    lengths = []
     with GGUFFile(path) as gguf:
         for name in gguf.tensors:
             head, _, index = name.partition(".")
@@ -52,25 +55,33 @@ def read_directions(path: Path, layers: int, width: int) -> dict[int, torch.Tens
             if vector.numel() != width or not torch.isfinite(norm) or not norm:
                 raise ValueError(f"{path}: {name} is not a finite nonzero vector of {width} values")
             out[int(index)] = vector / norm
+            lengths.append(norm.item())
     if not out:
         raise ValueError(f"{path}: no direction.N tensors")
+    if max(lengths) > 1.01 * min(lengths):
+        raise ValueError(f"{path}: the vectors are {min(lengths):.3g} to {max(lengths):.3g} long. "
+                         "A control vector that adds, or one with a strength per layer, has no "
+                         "such edit")
     return out
 
 
 def bases(directions: dict[int, torch.Tensor], layers: int, span: int) -> list[torch.Tensor]:
     """For the writes of each layer, an orthonormal basis [width, <= span] of the first `span`
-    directions they meet. Empty past the last direction."""
+    independent directions they meet. Empty past the last direction."""
     out = []
     width = next(iter(directions.values())).numel()
     for layer in range(layers):
-        ahead = [directions[i] for i in sorted(directions) if i >= layer][:span]
-        if not ahead:
-            out.append(torch.zeros(width, 0))
-            continue
-        basis, triangle = torch.linalg.qr(torch.stack(ahead, 1))
-        if triangle.diagonal().abs().min() < 1e-3:
-            raise ValueError(f"layer {layer}: the directions it meets are linearly dependent")
-        out.append((basis * triangle.diagonal().sign()).float())
+        ahead = torch.zeros(width, 0, dtype=torch.float64)
+        basis = ahead
+        for index in sorted(directions):
+            if index < layer or ahead.shape[1] == span:
+                continue
+            tried = torch.cat([ahead, directions[index][:, None]], 1)
+            q, triangle = torch.linalg.qr(tried)
+            # A file may repeat one direction at many layers.
+            if triangle.diagonal().abs().min() >= 1e-3:
+                ahead, basis = tried, q * triangle.diagonal().sign()
+        out.append(basis.float())
     return out
 
 
@@ -133,14 +144,16 @@ def convert(vector: Path, model: Path, strength: float, span: int, out_lora: Pat
     text = config.get("text_config", config)
     layers, width = text["num_hidden_layers"], text["hidden_size"]
     edits = bases(read_directions(vector, layers, width), layers, span)
-    if out_direction is not None:
-        architecture = MODELS.get((layers, width, text.get("num_experts")))
-        if architecture is None:
-            raise ValueError(f"{model}: the engine has no direction adapter for this geometry")
-        write_direction(out_direction, architecture, edits, strength)
+    architecture = MODELS.get((layers, width, text.get("num_experts")))
+    if out_direction is not None and architecture is None:
+        raise ValueError(f"{model}: the engine has no direction adapter for this geometry")
     if out_lora is not None:
         with SafetensorsSource(model) as source:
             factors = lora_factors(source, edits, strength, span)
+    if out_direction is not None:
+        out_direction.parent.mkdir(parents=True, exist_ok=True)
+        write_direction(out_direction, architecture, edits, strength)
+    if out_lora is not None:
         out_lora.mkdir(parents=True, exist_ok=True)
         save_file(factors, out_lora / "adapter_model.safetensors", {"format": "pt"})
         (out_lora / "adapter_config.json").write_text(json.dumps({
@@ -160,9 +173,9 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, required=True,
                         help="base checkpoint; --out-direction reads only its config.json")
     parser.add_argument("--strength", type=float, default=1.5,
-                        help="1 removes the directions from every write, more reverses them")
+                        help="1 removes the directions from each output, more reverses them")
     parser.add_argument("--span", type=int, default=3,
-                        help="how many of the directions ahead of it each write loses")
+                        help="how many of the directions ahead of it each output loses")
     parser.add_argument("--out-lora", type=Path, help="directory of the PEFT LoRA")
     parser.add_argument("--base", help="the base model's repository, for the LoRA's config")
     parser.add_argument("--out-direction", type=Path, help="NInfer-all GGUF for --lora")
