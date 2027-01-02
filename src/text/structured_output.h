@@ -2,10 +2,12 @@
 #include "ninfer/base.h"
 #include "ninfer/types_fwd.h"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::text {
@@ -74,6 +76,14 @@ public:
     void ban_at(std::uint64_t position, std::span<const TokenId> tokens, bool completions);
     // Column i is conditioned on drafts[0..i). Unreachable suffix columns are unrestricted.
     void fill_masks(std::span<std::uint32_t> masks, std::span<const TokenId> drafts) const;
+    // Drafts of up to `room` tokens made with what the grammar dictates: a JSON schema leaves the
+    // model no choice about its names and most of its punctuation. `drafts` that the grammar admits
+    // stand as they are; where there are none, or from the first one it rejects, comes the text it
+    // leaves no choice about, in the whitespace this answer has used in the same place.
+    // Verification decides as about any draft. Returns `drafts` cut to `room` where nothing is
+    // dictated or the compiler has no tokenizer.
+    [[nodiscard]] std::vector<TokenId> dictate(std::span<const TokenId> drafts,
+                                               std::size_t room) const;
 private:
     struct Impl;
     explicit GrammarState(std::unique_ptr<Impl> impl);
@@ -84,8 +94,10 @@ private:
 class StructuredCompiler {
 public:
     static constexpr std::int64_t kCacheBytes = 256 * 1024 * 1024;
+    // The tokens the model's tokenizer gives a text, for GrammarState::dictate.
+    using Encode = std::function<std::vector<TokenId>(std::string_view)>;
     StructuredCompiler(std::vector<std::string> decoded_vocab, std::vector<int> stop_tokens,
-                       std::int64_t cache_bytes = kCacheBytes);
+                       std::int64_t cache_bytes = kCacheBytes, Encode encode = {});
     ~StructuredCompiler();
     std::shared_ptr<GrammarState> compile(const StructuredOutputOptions& options,
                                           const StructuredOutputEnvelope& envelope = {});

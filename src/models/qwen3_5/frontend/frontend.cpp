@@ -2603,7 +2603,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             const auto cache_bytes = text::StructuredCompiler::kCacheBytes /
                                      (impl_->separate_call_vocabulary ? 2 : 1);
             compiler_for_request() = std::make_unique<text::StructuredCompiler>(
-                std::move(vocab), impl_->tokenizer->default_stop_token_ids(), cache_bytes);
+                std::move(vocab), impl_->tokenizer->default_stop_token_ids(), cache_bytes,
+                [tokenizer = impl_->tokenizer](std::string_view text) {
+                    return tokenizer->encode(text);
+                });
         }
         auto& compiler = *compiler_for_request();
         if (structured.kind != StructuredOutputKind::None && tools && !impl_->inkling &&

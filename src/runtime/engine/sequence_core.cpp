@@ -3277,8 +3277,14 @@ struct SequenceCore<Instance>::Impl {
                     request->lookup_yield.rest();
                     found = 0;
                 }
-                if (found != 0) {
-                    proposal.resize(found);
+                proposal.resize(found);
+                // Without a drafter a structured answer also drafts the text its grammar dictates.
+                // Beside one that gained nothing: a schema's names and punctuation are what a
+                // drafter gets right anyway.
+                if (model_drafts == 0 && request->constrained) {
+                    proposal = request->output.grammar_state()->dictate(proposal, room);
+                }
+                if (!proposal.empty()) {
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
                     model_prefix.push_back(0);

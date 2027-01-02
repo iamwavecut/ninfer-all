@@ -18,6 +18,24 @@ that needs them: the next token's mask, or in a speculative round one mask per d
 filled in parallel. Speculation is automatic: a constrained request verifies drafts (MTP,
 DFlash/DFlash2, a context lookup) while its masks take at most 4 ms, which the verification
 hides, and decodes without drafts while they cost more, resuming once they are cheap again.
+
+Where context lookup is the only source of drafts (Flint by default; DeepSeek-V4.1, Hy4-Flash,
+Inkling 2, Mistral 5 and Muse Glimmer under `--spec none --lookup-ngram N`), the engine also drafts
+what the grammar leaves no choice about: the names, colons and brackets of a schema's objects and the
+rest of an `enum` value, in the whitespace that the answer uses. They are verified like any draft, so
+the answer stays the one without them. An order of 12 items on an RTX 3090 (350 W, PCIe 4.0 x16,
+experts in RAM, one request, greedy, servers in the order ABBA), tok/s without and with them; every
+answer was the same, character for character:
+
+| | Flint UD-Q4_K_XL | Mistral 5 Nano OrbitQuant STQ 3-bit, `--spec none --lookup-ngram 8` |
+|---|---:|---:|
+| a JSON schema in `response_format` | 192 → 274 | 110 → 149 |
+| the same schema in the prompt too | 174 → 259 | 115 → 165 |
+| a required tool without `strict`, whose arguments are free | 212 → 212 | 117 → 117 |
+| the same tool with `strict: true` | Flint has no strict tools | 117 → 163 |
+
+Beside a draft model they gained nothing, so a server with one does not make them.
+
 A costly mask holds only its own request. The other families' Engines run the decode step
 without it: the row keeps its logits and samples once the mask is ready, while the other requests
 go on. The Qwen3.5 family computes such a request's next mask after each of its tokens and leaves
