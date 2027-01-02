@@ -167,6 +167,12 @@ void StqCpuActivation::set(int token, const std::int8_t* codes, float scale) {
     scales_[std::size_t(token)] = scale;
 }
 
+void StqCpuActivation::copy_token(int token, const StqCpuActivation& from, int from_token) {
+    std::copy_n(from.codes(from_token), 2 * std::size_t(k_),
+                codes_.data() + std::size_t(token) * 2 * std::size_t(k_));
+    scales_[std::size_t(token)] = from.scale(from_token);
+}
+
 void stq_cpu_rows(const StqCpuMatrix& w, const StqCpuActivation& x, int row_begin, int row_end,
                   float* y, std::size_t y_stride, GgufCpuBackend backend) {
     if (!is_stq(w.format) || w.k != x.k() || w.k % kTile != 0 || row_begin % kTile != 0 ||

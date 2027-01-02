@@ -232,7 +232,7 @@ some of them: each of the others is then an object of its own. These limits appl
   `a_projection` and `b_projection`.
 - The vision towers of Muse Glimmer and Gemma 4 take STQ for all of a block's query, key and value or for none.
 - DSpine and DMTP drafters and DeepSeek-V4.1's loop adapter overlay convert without STQ matrices.
-- For experts in host memory or files, CPU threads compute a share of the misses in Hy4-Flash and Mistral 5.
+- For experts in host memory or files, CPU threads compute a share of the misses in Qwen4, Hy4-Flash and Mistral 5.
   In the other families with STQ experts off the device, the GPU copies all of them.
 - Gemma 4's vision tower on the CPU takes BF16 matrices only.
 

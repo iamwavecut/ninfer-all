@@ -7,6 +7,7 @@
 
 #include "core/expert_delivery.h"
 #include "core/qtype.h"
+#include "models/stq_cpu_experts.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 #include "ops/moe_experts/stq_expert_cpu.h"
@@ -25,15 +26,8 @@ struct CpuExpertLayer {
     bool split                = false;
     QType up                  = gate_up;
     std::int64_t up_row_bytes = 0;
-    // STQ banks: the basis of the down rows' input (one for all layers that share it), and by expert
-    // the rows' format and the factor of their products. The gate and up rows' input comes in its
-    // basis from the GPU.
-    struct StqRows {
-        QType format = QType::STQ2_ROW_BF16;
-        float factor = 0;
-    };
-    std::shared_ptr<const ops::StqCpuBasis> down_basis;
-    std::vector<StqRows> stq_gate_up, stq_down;
+    // STQ banks. The gate and up rows' input comes in its basis from the GPU.
+    StqCpuExperts stq;
 };
 
 class CpuExperts final : public ExpertCpuProducts {

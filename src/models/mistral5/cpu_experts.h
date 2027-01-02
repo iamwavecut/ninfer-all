@@ -9,6 +9,7 @@
 // STQ rows, over inputs rotated and quantized as kernels::stq_experts does.
 
 #include "core/expert_delivery.h"
+#include "models/stq_cpu_experts.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 #include "ops/moe_experts/stq_expert_cpu.h"
 
@@ -28,21 +29,10 @@ public:
         QType up = QType::GGUF_MXFP4, down = QType::GGUF_MXFP4;
     };
 
-    struct StqRows {
-        QType format = QType::STQ2_ROW_BF16;
-        float factor = 0; // ops::stq_expert_factor
-    };
-
-    // A bank of STQ experts: the bases of the inputs of w1 and w2 and the rows of every expert that
-    // the delivery serves. No bases: the CPU does not compute them.
-    struct StqBank {
-        std::shared_ptr<const ops::StqCpuBasis> up_basis, down_basis;
-        std::vector<StqRows> up, down;
-    };
-
-    // `stq`: by bank, or none of a model without STQ experts.
+    // `stq`: by bank, the experts that the delivery serves, whose gate_up are the rows of w1; or none
+    // of a model without STQ experts.
     CpuExperts(int latent, int width, int routes, bool tiled, std::vector<Formats> formats = {},
-               std::vector<StqBank> stq    = {},
+               std::vector<StqCpuExperts> stq = {},
                ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic);
 
     // The tokens' BF16 latents [tokens][latent], what a call passes to ExpertDelivery::begin.
@@ -70,7 +60,7 @@ private:
         const std::uint8_t* down = nullptr;
         std::vector<int> pairs;
         const std::uint16_t *up_norms = nullptr, *down_norms = nullptr; // STQ rows
-        StqRows up_rows, down_rows;
+        StqCpuExperts::Rows up_rows, down_rows;
         ops::GgufCpuActivation input, middle;
         ops::StqCpuActivation stq_input, stq_middle;
         std::vector<float> rows;
@@ -87,7 +77,7 @@ private:
     ops::GgufCpuBackend backend_;
     bool tiled_;
     std::vector<Formats> formats_;
-    std::vector<StqBank> stq_;
+    std::vector<StqCpuExperts> stq_;
     std::vector<Job> jobs_;
     std::vector<Group> groups_;
     std::vector<float> inputs_, middle_, rows_;

@@ -1639,13 +1639,8 @@ void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt1993
 
     md::CpuExpertLayer layer;
     layer.gate_up = layer.up = layer.down = formats.front();
-    layer.down_basis = std::make_shared<ops::StqCpuBasis>(down_basis.input, kWidth);
-    for (const QType format : formats) {
-        layer.stq_gate_up.push_back(
-            {format, ops::stq_expert_factor(format, kLat, up_basis.input)});
-        layer.stq_down.push_back(
-            {format, ops::stq_expert_factor(format, kWidth, down_basis.input)});
-    }
+    layer.stq = models::StqCpuBases().experts(formats, formats, up_basis.input, down_basis.input,
+                                              kLat, kWidth);
     md::CpuExperts cpu({layer}, kLat, kWidth, kTopK, limit);
     require(cpu.supports(0), "the CPU takes STQ experts");
     std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());

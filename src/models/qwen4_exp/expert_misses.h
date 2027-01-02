@@ -41,6 +41,7 @@
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
 #include "models/qwen4_exp/expert_maps.h"
+#include "models/stq_cpu_experts.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include <array>
@@ -100,6 +101,11 @@ struct MissLayer {
     // before s_down (ops::moe_latent_gguf_add_products).
     std::int32_t latent_width = 0;
     std::vector<float> latent_scales;
+    // STQ experts: the gate projection has an expert's gate rows, then its up rows, and the up
+    // projection no bytes. The norms of its rows start stq_gate_up_norms[e] and stq_down_norms[e]
+    // bytes into its matrices.
+    StqCpuExperts stq;
+    std::vector<std::uint64_t> stq_gate_up_norms, stq_down_norms;
 };
 
 // The widest narrow call: ops::moe_experts_gguf takes the vector products up to this width; past

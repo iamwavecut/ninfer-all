@@ -47,6 +47,8 @@ public:
     // Room for `tokens` columns of k values, a multiple of 16; set() then fills each.
     void fit(int tokens, int k);
     void set(int token, const std::int8_t* codes, float scale);
+    // Token `token` as token `from_token` of `from`, an activation of the same k.
+    void copy_token(int token, const StqCpuActivation& from, int from_token);
     [[nodiscard]] int tokens() const noexcept { return tokens_; }
     [[nodiscard]] int k() const noexcept { return k_; }
     [[nodiscard]] float scale(int token) const noexcept { return scales_[std::size_t(token)]; }

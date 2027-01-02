@@ -117,6 +117,11 @@ target_include_directories(ninfer_qwen4_exp_ternary_misses_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
 set_tests_properties(ninfer_qwen4_exp_ternary_misses_test PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_qwen4_exp_stq_misses_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stq_misses.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_qwen4_exp_stq_misses_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_qwen4_exp_expert_stream_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_stream.cpp"
   LIBRARIES ninfer_model_runtime)
