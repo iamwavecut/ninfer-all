@@ -276,7 +276,11 @@ void test_repeated_groups(StructuredCompiler& compiler) {
               {"", "b", "bacacac", "bacbacacac"}},
              {"(ba{1,2}){0,}", R"(("b" "a"{1,2}){0,})", {"", "ba", "babaa"}, {"b", "babaaa"}},
              {"((b{3,})?){1,}", R"((("b"{3,})?){1,})", {"", "bbb", "bbbb"}, {"b", "bb"}},
-             {"(b{1,2}c){2,}", R"(("b"{1,2} "c"){2,})", {"bcbc", "bcbbcbc"}, {"bc", "bcbbbc"}}}) {
+             {"(b{1,2}c){2,}", R"(("b"{1,2} "c"){2,})", {"bcbc", "bcbbcbc"}, {"bc", "bcbbbc"}},
+             // Classes that leave out characters outside ASCII, alone and in a choice.
+             {"[^а-я]{1,3}", "[^а-я]{1,3}", {"A0", "éЯ😀", "Ox"}, {"б", "aя", "abcd"}},
+             {"([^Ł]|q)+", "([^Ł] | \"q\")+", {"A", "qÅŃ"}, {"", "Ł", "aŁ"}},
+             {"([^aé]|[^é日])*", "([^aé] | [^é日])*", {"", "a日b"}, {"é", "aé"}}}) {
         const auto check = [&](const char* kind, const std::shared_ptr<GrammarState>& grammar,
                                const char* quote) {
             for (const std::string& value : test.valid) {
@@ -301,6 +305,69 @@ void test_repeated_groups(StructuredCompiler& compiler) {
               "\"");
         check("a regular expression", of(StructuredOutputKind::Regex, test.pattern), "");
         check("a grammar", of(StructuredOutputKind::Grammar, "root ::= " + test.grammar), "");
+    }
+}
+
+// Repetitions of one character: those that end the text, those before characters that they could not
+// continue, and choices of characters inside. Every mask holds exactly the tokens the grammar accepts.
+void test_repeated_characters() {
+    std::vector<std::string> vocab(257);
+    for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
+    for (const char* text :
+         {"ab", "abc", "a\n", "\n\n", " a", "é", "éa", "aé", "😀", "a😀b", "ab, ", "a.", "ab.\n",
+          "日本", "1a", "12", "123", "a-", "END", "aEND", "EN", "x1"}) {
+        vocab.emplace_back(text);
+    }
+    vocab.emplace_back("\xC3"); // the first byte of é, and its second one with a letter
+    vocab.emplace_back("\xA9z");
+    const TokenId stop = 256;
+    StructuredCompiler compiler(vocab, {stop});
+    const std::size_t words = (vocab.size() + 31) / 32;
+    struct Case {
+        const char* pattern;
+        std::string text; // what the pattern accepts
+        bool grammar = false;
+    };
+    for (const Case& test : std::initializer_list<Case>{
+             {"(.|\\n){3,9}", "ab\né😀b"},
+             {"(.|\\n){3,9}", "ab\né😀bab日"},
+             {"[\\s\\S]{0,6}", "é\n日a"},
+             {"[^a]{2,}", "é\n日bc"},
+             {"[a-z]{2,5}[.!]", "abcz."},
+             {"([a-z]|é){2,5}[^a-zé]", "abéz日"},
+             {"([^a]|a){2,200}", "abéz日"},
+             {"([^ab]|a|é){2,7}", "aé\n日a"},
+             {"(x|[0-9]){1,4}-(.|\\n){2,4}", "x12-a\nb"},
+             {"(.|\\n){2,8}END", "ab\nEND"},
+             {"([a-z]{1,3}|[0-9]{2})", "abc"},
+             {"(a|b|ab){2,4}", "abab"},
+             {"root ::= \"a\" tail\ntail ::= [a-z]{2,4} | \"1\" tail", "a11abc", true},
+             {"root ::= tail \"!\"\ntail ::= [a-z]{2,4}", "abc!", true}}) {
+        StructuredOutputOptions options{
+            test.grammar ? StructuredOutputKind::Grammar : StructuredOutputKind::Regex, {}};
+        options.grammar    = test.pattern;
+        const auto grammar = compiler.compile(options);
+        for (std::size_t at = 0;; ++at) {
+            std::vector<std::uint32_t> mask(words);
+            grammar->fill_masks(mask, {});
+            for (TokenId token = 0; token < static_cast<TokenId>(vocab.size()); ++token) {
+                bool accepted = true;
+                try {
+                    grammar->fork()->accept(std::vector<TokenId>{token});
+                } catch (const std::logic_error&) { accepted = false; }
+                require(accepted == (((mask[token / 32] >> (token % 32)) & 1U) != 0),
+                        ("the mask of " + std::string(test.pattern) + " after " +
+                         std::to_string(at) + " bytes is wrong about token " +
+                         std::to_string(token))
+                            .c_str());
+            }
+            if (at == test.text.size()) {
+                require(((mask[stop / 32] >> (stop % 32)) & 1U) != 0,
+                        ("the whole text of " + std::string(test.pattern) + " cannot end").c_str());
+                break;
+            }
+            grammar->accept(std::vector<TokenId>{static_cast<unsigned char>(test.text[at])});
+        }
     }
 }
 
@@ -552,6 +619,7 @@ int main() {
         test_schema_forms(compiler);
         test_string_formats(compiler);
         test_repeated_groups(compiler);
+        test_repeated_characters();
         test_deep_schemas(compiler);
         test_long_answers(compiler);
         test_dictated(vocab);

@@ -35,8 +35,9 @@ bounds use the existing vendored object generator. CPU equivalence, prefix
 reachability and committed/speculative-state regressions guard these contracts.
 
 Counted-repetition supplement (from upstream XGrammar after v0.2.7, generalized in Neroued/ninfer
-0a8530d44): a repetition whose unit is a deterministic, prefix-free byte language, followed by a
-byte that cannot start a unit, stays one counted repeat edge in a rule of its own
+0a8530d44): a repetition whose unit is a deterministic, prefix-free byte language, followed by
+characters that cannot start a unit or by the end of the text, stays one counted repeat edge in a
+rule of its own
 (`RepetitionRangeExpanderImpl::TryCountedRepeat`), and the unit's FSM is normalized to a DFA. For
 every state of such a unit, `PopulateRepeatMasks` classifies the tokens by the repetitions they
 consume, including partial UTF-8 and escape states: tokens that stay inside go into cumulative
@@ -110,3 +111,19 @@ whole. The masks beside N drafts take N + 1 forks. Gemma 4's vocabulary, an Appl
 round's masks beside 15 drafts: 2.37 ms after an answer of 30 KB and 7.0 ms after 90 KB before, 0.55
 and 0.81 ms now, the same masks. Regression: tests/text/test_structured_output.cpp compares the
 masks beside drafts with the answer's own across the blocks' ends.
+
+The end of the text (`RepetitionRangeExpanderImpl::FindFinalRules`, `FindFinalRuleFSMs` in
+cpp/compiled_grammar.cc): a repetition that ends a rule is counted when nothing follows that rule,
+so the regular expression of a whole answer, `(.|\n){200,1200}` or `[a-z]{2,40}`, is one counted
+edge. Qwen3's vocabulary of 151,669 tokens, an Apple M-series CPU, the mean mask of an answer:
+`(.|\n){200,1200}` 674 ms before and 0.01 ms now, `(.|\n){20,80}` 30 and 0.01 ms,
+`[\s\S]{200,1200}` 14 and 0.01 ms.
+
+Choices of characters (`SingleElementExprEliminator::MergeCharacters`, after Brontir/NInferno#2667): a
+choice between single characters and classes, `(.|\n)`, is one class, so a repetition of it that
+cannot be counted, `(.|\n){20,80}END`, does not leave and enter a rule at every character.
+
+Excluded characters (`BuildNegativeCharacterClass`): `[^а-я]` cut its code points to one byte, so it
+accepted `а` and refused digits and the letters to `O`. It now takes the characters between the
+excluded ranges. Regressions of the three are in tests/text/test_structured_output.cpp, which compares
+every mask with token acceptance.

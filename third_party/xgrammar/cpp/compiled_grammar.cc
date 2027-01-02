@@ -115,6 +115,52 @@ struct RepetitionFollowBytes {
   ByteSet under_any;
 };
 
+// The rules with whose end the whole text ends (RepetitionRangeExpanderImpl::FindFinalRules, read
+// from the FSMs, which are all that a deserialized grammar has).
+std::vector<bool> FindFinalRuleFSMs(const Grammar& grammar) {
+  const int32_t num_rules = grammar->NumRules();
+  std::vector<bool> is_final(num_rules, true);
+  std::vector<std::vector<int32_t>> ending(num_rules);
+  for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
+    if (const auto* suffix_stop_info = grammar->GetSuffixStopInfo(rule_id)) {
+      for (int32_t ref : {suffix_stop_info->body_rule_id, suffix_stop_info->marker_rule_id}) {
+        if (ref >= 0) is_final[ref] = false;
+      }
+    }
+    const auto& rule_fsm = grammar->per_rule_fsms[rule_id];
+    if (!rule_fsm.has_value()) return std::vector<bool>(num_rules, false);
+    const auto& fsm = rule_fsm->GetFsm();
+    std::unordered_set<int> reachable_states;
+    fsm.GetReachableStates(&reachable_states);
+    for (int state : reachable_states) {
+      for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+        if (edge.IsRuleRef()) {
+          if (fsm.IsEndState(edge.target) && fsm.GetFsm().GetEdges(edge.target).size() == 0) {
+            ending[rule_id].push_back(edge.GetRefRuleId());
+          } else {
+            is_final[edge.GetRefRuleId()] = false;
+          }
+        } else if (edge.IsRepeatRef()) {
+          is_final[grammar->complete_fsm.GetRepeatEdgeInfo(edge.GetAuxIndex()).RuleId()] = false;
+        }
+      }
+    }
+  }
+  std::vector<int32_t> followed;
+  for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
+    if (!is_final[rule_id]) followed.push_back(rule_id);
+  }
+  for (size_t i = 0; i < followed.size(); ++i) {
+    for (int32_t ref : ending[followed[i]]) {
+      if (is_final[ref]) {
+        is_final[ref] = false;
+        followed.push_back(ref);
+      }
+    }
+  }
+  return is_final;
+}
+
 std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(const Grammar& grammar
 ) {
   const int32_t num_rules = grammar->NumRules();
@@ -130,6 +176,7 @@ std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(co
     }
   }
 
+  const auto final_rules = FindFinalRuleFSMs(grammar);
   std::vector<bool> disqualified(num_rules, false);
   std::vector<bool> referenced(num_rules, false);
   std::vector<RepetitionFollowBytes> follow_bytes(num_rules, {ByteSet().set(), ByteSet()});
@@ -162,7 +209,8 @@ std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(co
           continue;
         }
         referenced[body_rule_id] = true;
-        if (rule_fsm->GetFsm().IsEndState(edge.target)) {
+        // A repetition that ends its rule is followed by what follows the rule: nothing, or unknown.
+        if (rule_fsm->GetFsm().IsEndState(edge.target) && !final_rules[rule_id]) {
           disqualified[body_rule_id] = true;
           continue;
         }
