@@ -511,6 +511,42 @@ void test_prompt() {
         expect(!prompt.summary().model_opens_reasoning,
                "the model does not open reasoning inside a forced call");
     }
+    {
+        // Reasoning efforts: Mistral 5 accepts low, high and max; xhigh maps to high rather than
+        // escalating to max, while minimal maps to low and medium maps to high.
+        using E = ninfer::ReasoningEffort;
+        const std::array<std::pair<E, std::string_view>, 7> cases = {{
+            {E::None, "low"},
+            {E::Minimal, "low"},
+            {E::Low, "low"},
+            {E::Medium, "high"},
+            {E::High, "high"},
+            {E::XHigh, "high"},
+            {E::Max, "max"},
+        }};
+        for (const auto& [effort, rendered] : cases) {
+            ninfer::PromptInput input;
+            input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+            input.options.continuation     = ninfer::PromptContinuationMode::NewAssistantTurn;
+            input.options.reasoning_effort = effort;
+            const auto prompt              = frontend.prepare(std::move(input));
+            const auto ids                 = prompt.token_ids();
+            const std::string settings     = R"([MODEL_SETTINGS]{"reasoning_effort": ")" +
+                                         std::string(rendered) + R"("}[/MODEL_SETTINGS])";
+            expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                       tokens_of("<s>" + settings + "[INST]a[/INST]"),
+                   "reasoning effort -> " + std::string(rendered) + ": " + decoded(ids));
+        }
+        ninfer::PromptInput kwargs_input;
+        kwargs_input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        kwargs_input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        kwargs_input.options.chat_template_kwargs_json = R"({"reasoning_effort": "xhigh"})";
+        const auto kwargs_prompt                       = frontend.prepare(std::move(kwargs_input));
+        const auto kwargs_ids                          = kwargs_prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(kwargs_ids.begin(), kwargs_ids.end()) ==
+                   tokens_of("<s>" + kHigh + "[INST]a[/INST]"),
+               "chat_template_kwargs xhigh renders high: " + decoded(kwargs_ids));
+    }
 }
 
 std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_view forced = {}) {
