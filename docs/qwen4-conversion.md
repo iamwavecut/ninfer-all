@@ -115,6 +115,10 @@ The artifact answered questions in English and Russian, called a tool, described
 a phrase in a 24,510-token prompt on an RTX 3090 with host experts. Its perplexity and its decoded
 text have not been compared with the release's own code.
 
+alesha-pro's refusal directions for this model convert to
+[an adapter that each request switches](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#a-control-vector-that-projects)
+and to a LoRA that merges during conversion.
+
 ### Agnes-3.1-Pro
 
 [Agnes-3.1-Pro](https://huggingface.co/Agnes-AI/Agnes-3.1-Pro) (Qwen Community License 1.0) has the

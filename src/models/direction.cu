@@ -19,7 +19,7 @@ template <class T>
 __global__ void project_rows(T* values, int width, const int* lanes, int slot, const float* scales,
                              int adapters, const float* basis, const int* owners,
                              const float* factors, int count) {
-    __shared__ float partial[256], coeff[2 * kMaximumLoraAdapters];
+    __shared__ float partial[256], coeff[kMaximumDirectionRank * kMaximumLoraAdapters];
     const int tid = threadIdx.x;
     T* row        = values + std::size_t(blockIdx.x) * width;
     scales += (lanes ? lanes[blockIdx.x] : slot) * adapters;
