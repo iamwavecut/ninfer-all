@@ -62,6 +62,7 @@ constexpr Family families[] = {
     {"nvfp4_cublas_int8", Integer | Memory | Lt, kNvfp4},
     {"nvfp4_general_mid", Mixed | Memory, kNvfp4},
     {"nvfp4_general_prefill", Mixed | Memory, kNvfp4},
+    {"nvfp4_general_round", Mixed | Memory, kNvfp4},
     {"nvfp4_int8", Integer | Memory, kNvfp4},
     {"q4_linear_add", Integer | Memory, kInteger},
     {"q4_linear_swiglu", Integer | Memory, kInteger},

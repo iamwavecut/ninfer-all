@@ -529,7 +529,7 @@ one-token decode. Use one slot, one GPU, unsealed F16 KV and W4A16 decode, witho
 
 For [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#proposal-trees)
 with explicit `--spec dflash2`, verify alternate continuations. Use one slot, one GPU,
-unsealed F16 KV and a fixed draft limit. This disables timed probes and excludes
+any KV format but the sealed ones and a fixed draft limit. This disables timed probes and excludes
 probability floors. Context lookup takes priority. Greedy requests without penalties,
 grammar, banned words or logprobs use the tree when there is no copy. Other requests
 use the chain.
@@ -585,7 +585,7 @@ MTP only: the draft head attends to the first 64 keys and the newest `N` before 
 
 `--lookup-ngram N` · **Default** `0` (off); without `--spec` `8` for Flint, and for Hy4-Flash with device or host experts, up to `--max-concurrency 8`, where its artifact has no draft model, and beside the automatic MTP of Qwen4-35B-A3B (with device experts up to `--max-concurrency 32`, with host or disk experts on one device at `1`) and of Gemma 4 26B-A4B with device experts up to `--max-concurrency 8`, beside Mistral 5 Nano's automatic MTP, beside Muse Glimmer's automatic DFlash2 (alone for an artifact without its drafter), and, for the [rows of tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) alone, beside Hy4-Flash's automatic DFly2 and, at `--max-concurrency 1` on one device, Qwen3.8-Flash-Next's automatic drafter; `24` beside Inkling 2's automatic DSpark and Neutrino-2's automatic `eagle3`
 
-Context-lookup drafting alongside `--spec` (Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano and Muse Glimmer also without it): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, for 64 tokens past an edit from the nearest occurrence of its last four tokens within 64 positions of that copy (`N` above 4), else from the newest. Where the sequence is a table, a numbered list or an array of records, the [next rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) are proposed with their numbers counted on. Exact, since verification rejects a wrong guess.
+Context-lookup drafting alongside `--spec` (Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano and Muse Glimmer also without it): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, for 64 tokens past an edit from the nearest occurrence of its last four tokens within 64 positions of that copy (`N` above 4), else from the newest. A text that the output writes with other JSON escapes than its source has is [copied too](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#copies-into-and-out-of-json-strings). Where the sequence is a table, a numbered list or an array of records, the [next rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) are proposed with their numbers counted on. Exact, since verification rejects a wrong guess.
 
 #### `--lookup-draft-tokens`
 

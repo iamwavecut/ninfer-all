@@ -2607,6 +2607,7 @@ struct Executor::Impl {
             const bool fused =
                 quantized && kv.key == KvCoding::Mxfp8 && kv.value == KvCoding::Mxfp8;
             if (fused) {
+                qa.slots = tree ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
                 kernels::qkv_post_mxfp8(qa, p.k_plane, p.v_plane, stream);
             } else if (seals || quantized) {
                 // Row r's K and V at a workspace staging: a sealed call's rows [r][KV heads][D],
@@ -2636,7 +2637,7 @@ struct Executor::Impl {
             if (!fused) { kernels::qkv_post(qa, stream); }
             if (quantized && !fused) {
                 store_rows(p, qa.k_cache, qa.v_cache, qa.head_stride, 0, b, 0, 0,
-                           static_cast<const std::int32_t*>(d_positions.p),
+                           static_cast<const std::int32_t*>(tree ? d_slots.p : d_positions.p),
                            static_cast<const std::int32_t*>(d_sequences.p));
                 if (p.k_plane.rotated || p.k_plane.hadamard) {
                     ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream, p.k_plane.hadamard);
@@ -2798,9 +2799,9 @@ struct Executor::Impl {
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}, const dspine::ProposalTree* tree = nullptr) {
         const int n = int(sequences.size());
-        if (tree && (!options.draft_tree || n != 1 || sequences.front() != 0 ||
-                     options.sequences != 1 || tokens.size() > 32 || kv.quantized() ||
-                     kv.sealed() || model.ranks() != 1)) {
+        if (tree &&
+            (!options.draft_tree || n != 1 || sequences.front() != 0 || options.sequences != 1 ||
+             tokens.size() > 32 || kv.sealed() || model.ranks() != 1)) {
             throw std::invalid_argument("invalid Muse tree verification");
         }
         if (verify_drafts == 0 || n <= 0 ||
@@ -3630,7 +3631,7 @@ void Executor::compact_tree(std::span<const std::int32_t> path) {
     kernels::TreeCommit a{};
     if (!impl_->options.draft_tree || impl_->verify_widths.size() != 1 || path.empty() ||
         path.front() != 0 || path.size() > std::size(a.path) ||
-        path.back() >= int(impl_->verify_widths.front()) || impl_->layers.size() > std::size(a.layers)) {
+        path.back() >= int(impl_->verify_widths.front())) {
         throw std::invalid_argument("invalid tree path");
     }
     impl_->spine->compact_features(path, impl_->stream);
@@ -3639,9 +3640,23 @@ void Executor::compact_tree(std::span<const std::int32_t> path) {
     a.count = int(path.size());
     a.heads = impl_->kv_heads;
     std::copy(path.begin(), path.end(), a.path);
+    const auto add = [&](void* rows, std::int64_t head, std::int64_t row_bytes, int ring) {
+        if (a.blocks == int(std::size(a.planes))) {
+            throw std::logic_error("more cache planes than a tree commit takes");
+        }
+        a.planes[a.blocks++] = {static_cast<std::uint8_t*>(rows), head, int(row_bytes), ring};
+    };
     for (const auto& layer : impl_->layers) {
-        a.layers[a.blocks++] = {static_cast<__half*>(layer.k.p), static_cast<__half*>(layer.v.p),
-                                layer.head_stride, layer.ring};
+        if (layer.full && impl_->kv.quantized()) {
+            for (const auto& plane : {layer.k_plane, layer.v_plane}) {
+                add(plane.codes, plane.code_head, plane.code_row, 0);
+                add(plane.scales, plane.scale_head, plane.scale_row, 0);
+            }
+        } else {
+            const std::int64_t row = impl_->head_dim * std::int64_t(sizeof(__half));
+            add(layer.k.p, layer.head_stride * std::int64_t(sizeof(__half)), row, layer.ring);
+            add(layer.v.p, layer.head_stride * std::int64_t(sizeof(__half)), row, layer.ring);
+        }
     }
     kernels::compact_tree(a, impl_->stream);
 }

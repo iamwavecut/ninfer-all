@@ -627,6 +627,7 @@ struct SharedPrefixSlot {
 struct RequestControl {
     runtime::LookupIndex lookup_index;
     std::shared_ptr<const runtime::DigitTokens> digits; // the prompt's, for a lookup's rows
+    std::shared_ptr<const runtime::TokenText> token_text; // and for its escaped copies
     std::unique_ptr<NgramProposer> ngram;
     // The build of `ngram` until its first proposal takes it.
     std::shared_ptr<NgramIndexBuild> ngram_build;

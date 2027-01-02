@@ -851,27 +851,46 @@ std::size_t decode_attention_workspace_floats(int batch, int query_heads, int sp
     return rows * kD + 2 * rows;
 }
 
-// A thread owns one vector of one head in a single plane for the entire path.
-// The source rows increase strictly, so an earlier write cannot overwrite a later read.
+// A thread owns one unit of a row, in one head of one plane, for the whole path. The source rows
+// increase strictly, so an earlier write cannot overwrite a later read.
+constexpr int kCommitThreads = 16;
+
 __global__ void compact_tree_kernel(TreeCommit a) {
     ninfer::pdl::arch_enter();
-    const auto& layer = a.layers[blockIdx.x];
-    const int h = blockIdx.y / 2;
-    auto* plane = (blockIdx.y & 1 ? layer.values : layer.keys) + h * layer.stride;
-    auto* vectors = reinterpret_cast<uint4*>(plane) + threadIdx.x;
-    for (int i = 1; i < a.count; ++i) {
-        if (a.path[i] == i) { continue; }
-        int dst = a.base + i, src = a.base + a.path[i];
-        if (layer.ring) {
-            dst %= layer.ring;
-            src %= layer.ring;
+    const auto& plane = a.planes[blockIdx.x];
+    auto* rows        = plane.rows + std::int64_t(blockIdx.y) * plane.head;
+    const auto move   = [&]<class Unit>() {
+        if (int(threadIdx.x) * int(sizeof(Unit)) >= plane.row_bytes) { return; }
+        for (int i = 1; i < a.count; ++i) {
+            if (a.path[i] == i) { continue; }
+            int dst = a.base + i, src = a.base + a.path[i];
+            if (plane.ring != 0) {
+                dst %= plane.ring;
+                src %= plane.ring;
+            }
+            const auto at = [&](int row) -> Unit& {
+                return reinterpret_cast<Unit*>(rows + std::int64_t(row) *
+                                                          plane.row_bytes)[threadIdx.x];
+            };
+            at(dst) = at(src);
         }
-        vectors[dst * (kD / 8)] = vectors[src * (kD / 8)];
+    };
+    if (plane.row_bytes % sizeof(uint4) == 0) {
+        move.template operator()<uint4>();
+    } else {
+        move.template operator()<std::uint16_t>();
     }
 }
 
 void compact_tree(const TreeCommit& args, cudaStream_t stream) {
-    ninfer::pdl::launch_arch(dim3(args.blocks, 2 * args.heads), kD / 8, 0, stream,
+    for (int i = 0; i < args.blocks; ++i) {
+        const int bytes = args.planes[i].row_bytes;
+        const int unit  = bytes % int(sizeof(uint4)) == 0 ? int(sizeof(uint4)) : 2;
+        if (bytes <= 0 || bytes % unit != 0 || bytes > kCommitThreads * unit) {
+            throw std::invalid_argument("muse_glimmer tree commit: a row of 2 to 256 bytes");
+        }
+    }
+    ninfer::pdl::launch_arch(dim3(args.blocks, args.heads), kCommitThreads, 0, stream,
                              compact_tree_kernel, args);
     check_launch("compact_tree");
 }
@@ -885,66 +904,54 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     if (args.batch <= 0) { return; }
     const dim3 grid(args.batch, args.kv_heads, args.splits);
     const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
-    if (args.paths) {
-        if (kc != KvCoding::F16 || vc != KvCoding::F16 || args.batch > 32) {
-            throw std::invalid_argument("tree attention needs F16 and at most 32 rows");
-        }
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-            decode_attention_kernel<KvCoding::F16, KvCoding::F16, SplitRows::Single, true>, args);
-    } else if (kc == KvCoding::F16 && vc == KvCoding::F16) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::F16, KvCoding::F16>, args);
-    } else if (args.ring != 0) {
+    if (args.ring != 0 && (kc != KvCoding::F16 || vc != KvCoding::F16)) {
         throw std::invalid_argument("muse_glimmer decode attention: quantized planes are linear "
                                     "caches");
-    } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
-        constexpr auto code = KvCoding::Int8G64;
-        const auto pick     = [&]<SplitRows Mode>() {
+    }
+    const auto launch = [&](dim3 blocks, auto kernel) {
+        ninfer::pdl::launch_arch(blocks, kDecodeThreads, 0, stream, kernel, args);
+    };
+    const auto single = [&]<KvCoding K, KvCoding V>() {
+        launch(grid, args.paths ? decode_attention_kernel<K, V, SplitRows::Single, true>
+                                : decode_attention_kernel<K, V>);
+    };
+    using C = KvCoding;
+    if (args.paths && (args.batch > 32 || args.k_plane.center || args.v_plane.center)) {
+        throw std::invalid_argument("tree attention takes at most 32 rows and planes without means");
+    }
+    if (kc == C::Int8G64 && vc == C::Int8G64 && !args.paths) {
+        const auto pick = [&]<SplitRows Mode>() {
             return args.k_plane.center || args.v_plane.center
-                       ? decode_attention_kernel<code, code, Mode, false, true>
-                       : decode_attention_kernel<code, code, Mode>;
+                       ? decode_attention_kernel<C::Int8G64, C::Int8G64, Mode, false, true>
+                       : decode_attention_kernel<C::Int8G64, C::Int8G64, Mode>;
         };
         if (args.pair_rows && args.batch >= 2) {
-            const dim3 pairs(args.batch / 2, args.kv_heads, args.splits);
-            ninfer::pdl::launch_arch(pairs, kDecodeThreads, 0, stream,
-                                     pick.template operator()<SplitRows::Pair>(), args);
-            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                     pick.template operator()<SplitRows::Remainder>(), args);
+            launch(dim3(args.batch / 2, args.kv_heads, args.splits),
+                   pick.template operator()<SplitRows::Pair>());
+            launch(grid, pick.template operator()<SplitRows::Remainder>());
         } else {
-            ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                     pick.template operator()<SplitRows::Single>(), args);
+            launch(grid, pick.template operator()<SplitRows::Single>());
         }
-    } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int4G32>,
-                                 args);
-    } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32>,
-                                 args);
-    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Fp8Row) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Fp8Row>,
-                                 args);
-    } else if (kc == KvCoding::Nvfp4G16 && vc == KvCoding::Nvfp4G16) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Nvfp4G16, KvCoding::Nvfp4G16>,
-                                 args);
-    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Nvfp4G16) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Nvfp4G16>,
-                                 args);
-    } else if (kc == KvCoding::Mxfp8 && vc == KvCoding::Mxfp8) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Mxfp8, KvCoding::Mxfp8>, args);
-    } else if (kc == KvCoding::Int4E8 && vc == KvCoding::Int4G32) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Int4E8, KvCoding::Int4G32>,
-                                 args);
-    } else if (kc == KvCoding::RootE8 && vc == KvCoding::Int4G32) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::RootE8, KvCoding::Int4G32>,
-                                 args);
+    } else if (kc == C::F16 && vc == C::F16) {
+        single.template operator()<C::F16, C::F16>();
+    } else if (kc == C::Int8G64 && vc == C::Int8G64) {
+        single.template operator()<C::Int8G64, C::Int8G64>();
+    } else if (kc == C::Int8G64 && vc == C::Int4G32) {
+        single.template operator()<C::Int8G64, C::Int4G32>();
+    } else if (kc == C::Lloyd4 && vc == C::Int4G32) {
+        single.template operator()<C::Lloyd4, C::Int4G32>();
+    } else if (kc == C::Fp8Row && vc == C::Fp8Row) {
+        single.template operator()<C::Fp8Row, C::Fp8Row>();
+    } else if (kc == C::Nvfp4G16 && vc == C::Nvfp4G16) {
+        single.template operator()<C::Nvfp4G16, C::Nvfp4G16>();
+    } else if (kc == C::Fp8Row && vc == C::Nvfp4G16) {
+        single.template operator()<C::Fp8Row, C::Nvfp4G16>();
+    } else if (kc == C::Mxfp8 && vc == C::Mxfp8) {
+        single.template operator()<C::Mxfp8, C::Mxfp8>();
+    } else if (kc == C::Int4E8 && vc == C::Int4G32) {
+        single.template operator()<C::Int4E8, C::Int4G32>();
+    } else if (kc == C::RootE8 && vc == C::Int4G32) {
+        single.template operator()<C::RootE8, C::Int4G32>();
     } else {
         throw std::invalid_argument("muse_glimmer decode attention: no kernel for these KV "
                                     "codings");

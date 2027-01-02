@@ -67,8 +67,11 @@ int main() {
         }
         std::cout << "PASS NVFP4 verification in single-token order\n";
     }
-    if (assistant) {
+    for (const KvCacheStorage storage :
+         {KvCacheStorage::BFloat16, KvCacheStorage::Mxfp8, KvCacheStorage::Int8Group64}) {
+        if (!assistant) { break; }
         models::muse_glimmer::ExecutorOptions opt;
+        opt.kv_cache    = storage;
         opt.max_context = 4096;
         opt.prefill_chunk = 512;
         opt.dflash2 = true;
@@ -127,7 +130,7 @@ int main() {
             std::cerr << "FAIL tree changed target logits or next DFlash2 proposal\n";
             return 1;
         }
-        std::cout << "PASS tree verification and commit\n";
+        std::cout << "PASS tree verification and commit, " << models::kv_storage_name(storage) << " KV\n";
     }
     if (assistant) {
         // A round of two sequences commits the drafter's context in one call: the drafts are those

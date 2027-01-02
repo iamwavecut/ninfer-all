@@ -92,6 +92,34 @@ on Muse Glimmer and Qwen4-35B-A3B, 15 on Qwen3.8-27B, 7 on the others. Replies w
 table (a comparison, an essay, code, Russian and a proof) kept their text and ran 3% slower to 5%
 faster on the six models measured; Gemma and Flint ran the tables only.
 
+## Copies into and out of JSON strings
+
+A model that saves a file with a tool writes it as a JSON string: `\n` for each newline, `\"` for each
+quote, `\\n` in a JSON text inside another. One that prints a file a tool returned writes it without
+them. The tokens then differ from the source's at every escape, and a copy by tokens ends there. A
+context lookup (`--lookup-ngram`) therefore also compares text: it unescapes the last tokens once or
+twice, or escapes them, looks for them in the text before, and proposes what follows there, escaped
+the same way. It starts where the last `--lookup-ngram` tokens match and an escape is among them,
+keeps to its source from then on, and finds the place again after an edit.
+
+Decode tok/s without and with it, one request, greedy, January 2, 2027, each model with its defaults on an
+RTX 5090 (575 W), Nano with host experts, Qwen3.8-27B with three MTP drafts and `--lookup-ngram 8`;
+Qwen4-35B-A3B with host experts and `--lookup-ngram 6` on an RTX 5070:
+
+| Model | A file into a JSON string | A file out of one | A JSON text into another | A file saved with a tool |
+|---|---:|---:|---:|---:|
+| Muse Glimmer 1.5 30B NVFP4 | 566 → 1,760 | 580 → 1,700 | 606 → 1,740 | 1,100 |
+| Flint UD-Q4_K_XL | 638 → 1,245 | 559 → 1,267 | 647 → 1,056 | 1,220 |
+| Mistral 5 Nano OrbitQuant STQ, 2.5 bits | 434 → 838 | 411 → 943 | 309 → 345 | 444 → 1,000 |
+| Qwen3.8-27B GSQ-RCO IQ3_S | 325 → 910 | 348 → 971 | 349 → 820 | 625 |
+| Qwen4-35B-A3B OrbitQuant STQ, 3 bits | 343 → 510 | 345 → 513 | 376 → 537 | 487 |
+
+Nano writes a call's arguments as JSON; the others write them as plain text, so that copy was fast before.
+Nano's JSON text inside another ran into the answer's limit of 3,200 tokens. Beside a drafter, an escaped
+copy shorter than the drafter's proposal leaves the round to it. Plain copies, prose and lists kept their
+texts and ran within 0.7 % of their speed before; one coding answer of Muse Glimmer, whose texts change with
+the width of a round, came out different and ran 2 % slower, and three others were level.
+
 ## Round shapes
 
 A round in which at least one row has a copy proposal is a copy round and verifies at the ngram

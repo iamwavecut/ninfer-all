@@ -101,6 +101,31 @@ CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset,
     return CodepointSpan{codepoint, offset, static_cast<std::size_t>(length)};
 }
 
+std::size_t whole_characters(std::string_view text) {
+    std::size_t at = 0;
+    while (at < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[at]);
+        const std::size_t length = lead < 0x80                   ? 1
+                                   : lead >= 0xC2 && lead < 0xE0 ? 2
+                                   : lead >= 0xE0 && lead < 0xF0 ? 3
+                                   : lead >= 0xF0 && lead < 0xF5 ? 4
+                                                                 : 0;
+        if (length == 0 || length > text.size() - at) { break; }
+        const auto follows = [&](std::size_t i) {
+            const auto byte = static_cast<unsigned char>(text[at + i]);
+            // The second byte rules out an overlong form, a surrogate and what is past U+10FFFF.
+            const unsigned low  = i == 1 && lead == 0xE0 ? 0xA0 : i == 1 && lead == 0xF0 ? 0x90 : 0x80;
+            const unsigned high = i == 1 && lead == 0xED ? 0x9F : i == 1 && lead == 0xF4 ? 0x8F : 0xBF;
+            return byte >= low && byte <= high;
+        };
+        std::size_t i = 1;
+        while (i < length && follows(i)) { ++i; }
+        if (i != length) { break; }
+        at += length;
+    }
+    return at;
+}
+
 std::vector<CodepointSpan> utf8_codepoints(std::string_view text, std::string_view context) {
     std::vector<CodepointSpan> codepoints;
     for (std::size_t offset = 0; offset < text.size();) {

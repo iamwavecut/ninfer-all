@@ -174,6 +174,8 @@ struct PreparedPromptData {
     std::shared_ptr<detail::NgramIndexBuild> ngram_index;
     // How the tokenizer writes numbers, for a context lookup's rows (runtime::SeriesDraft).
     std::shared_ptr<const runtime::DigitTokens> digits;
+    // The tokenizer, for its escaped copies (runtime::EscapedLookup).
+    std::shared_ptr<const runtime::TokenText> token_text;
     // Hybrid prefix-cache lookup keys over token_ids (program/prefix/block_keys.h): one chained
     // hash per full 64-token block and, with media, one cumulative Vision key per block.
     std::vector<std::uint64_t> block_hashes;
