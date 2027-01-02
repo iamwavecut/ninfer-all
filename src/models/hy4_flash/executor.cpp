@@ -14,7 +14,7 @@
 #include "core/tensor_split.h"
 #include "core/vmm.h"
 #include "core/weight_view.h"
-#include "models/hy4_flash/cpu_experts.h"
+#include "models/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
 #include "models/hy4_flash/vision.h"
 #include "models/expert_bank_formats.h"
@@ -1132,11 +1132,9 @@ struct Executor::Impl {
         std::vector<CpuExpertLayer> cpu_layers;
         StqCpuBases cpu_bases;
         const int lat = int(cfg.expert_latent_size), width = int(cfg.moe_intermediate);
+        const CpuExpertShape shape{lat, width, int(cfg.top_k_experts)};
         for (const auto& bank : model.expert_banks()) {
-            cpu_layers.push_back({bank.gate_up_type, bank.down_type,
-                                  std::int64_t(bank.gate_up_row_bytes),
-                                  std::int64_t(bank.down_row_bytes), bank.split, bank.up_type,
-                                  std::int64_t(bank.up_row_bytes)});
+            cpu_layers.emplace_back(bank);
             if (!is_stq(bank.gate_up_type)) { continue; }
             const PreparedLayer& pl = layers[cfg.dense_layers + cpu_layers.size() - 1];
             cpu_layers.back().stq =
@@ -1154,7 +1152,7 @@ struct Executor::Impl {
         }
         const bool cpu_share = (!options.expert_dma_share || *options.expert_dma_share < 1.0F) &&
                                std::ranges::any_of(cpu_layers, [&](const CpuExpertLayer& layer) {
-                                   return CpuExperts::computes(layer, lat, width);
+                                   return CpuExperts::computes(layer, shape);
                                });
         // Every rank's delivery has a CPU pool of its own on cores of its own. A rank past the
         // threads copies all its misses.
@@ -1164,24 +1162,17 @@ struct Executor::Impl {
         const auto give_cpu = [&](std::size_t r, ExpertCpuOptions& to,
                                   std::unique_ptr<CpuExperts>& cpu, DeviceBuffer& input) {
             if (!cpu_share || (ranks > 1 && threads[r] == 0)) { return; }
-            const auto [first, last]        = expert_range(r);
-            std::vector<CpuExpertLayer> own = cpu_layers;
-            for (CpuExpertLayer& layer : own) {
-                for (auto* rows : {&layer.stq.gate_up, &layer.stq.down}) {
-                    if (rows->empty()) { continue; }
-                    *rows = {rows->begin() + first, rows->begin() + last};
-                }
-            }
-            cpu = std::make_unique<CpuExperts>(std::move(own), lat, width, int(cfg.top_k_experts),
-                                               cfg.swiglu_limit);
-            to.products      = cpu.get();
-            to.input_bytes   = cpu->input_bytes();
-            to.product_bytes = cpu->product_bytes();
-            to.threads       = threads[r];
+            const auto [first, last] = expert_range(r);
+            std::vector<CpuExpertLayer> own;
+            for (const auto& layer : cpu_layers) { own.push_back(layer.part(first, last)); }
+            cpu = std::make_unique<CpuExperts>(
+                std::move(own), shape,
+                CpuExpertActivation{.formula = {.kind  = ops::StqActivation::Kind::ClampedSwiglu,
+                                                .limit = cfg.swiglu_limit},
+                                    .token_scales = true});
+            cpu->serve(to, options.expert_dma_share, threads[r]);
             to.first_core =
                 std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(r), 0U);
-            to.balance = !options.expert_dma_share;
-            if (options.expert_dma_share) { to.share = 1.0 - double(*options.expert_dma_share); }
             input = DeviceBuffer(round_up(cpu->input_bytes(), kAlign));
             if (r == 0) { workspace_bytes_total += input.bytes; }
         };
@@ -1757,17 +1748,12 @@ struct Executor::Impl {
         std::vector<ExpertDelivery::Input> cpu_in;
         if (cpu != nullptr && !pl.exp.bf16_experts() && !is_wide && T <= CpuExperts::kMaxTokens &&
             cpu->supports(block)) {
-            if (stq) {
-                cpu_in.push_back({stq_x.codes, std::size_t(T) * lat});
-                cpu_in.push_back({stq_x.scales, std::size_t(T) * sizeof(float)});
-            } else {
+            if (!stq) {
                 gguf::quantize_vector_activation(
                     x_bf16, lat, T, nullptr, cpu_buffer, st,
                     gguf::vector_activation_transposed(pl.exp.gate_up_type, T));
-                cpu_in.push_back({cpu_buffer, cpu->activation_bytes(block, T)});
             }
-            cpu_in.push_back({weights, cpu->weight_bytes(T)});
-            if (!stq) { cpu_in.push_back({scales, CpuExperts::scale_bytes(T)}); }
+            cpu_in = cpu->inputs(block, T, {cpu_buffer, stq_x, weights, scales});
         }
         const auto call =
             from.begin(block, ids, std::uint32_t(T * int(cfg.top_k_experts)), st, cpu_in);

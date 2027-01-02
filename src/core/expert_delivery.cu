@@ -168,8 +168,8 @@ struct Storage {
 };
 
 // Device ranges a call hands the host service (the CPU's operands), into mapped host memory: the
-// pairs' expert ids, then up to kCpuInputs inputs of the family's.
-constexpr int kCpuInputs = 3;
+// pairs' expert ids, then the family's inputs.
+constexpr int kCpuInputs = ExpertDelivery::kCpuInputs;
 struct HostCopies {
     const std::byte* source[1 + kCpuInputs]{};
     std::byte* target[1 + kCpuInputs]{};
@@ -3056,7 +3056,7 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
     if (cpu) {
         // The CPU's operands: the pairs' experts and the family's inputs.
         if (inputs.size() > std::size_t(kCpuInputs)) {
-            throw std::invalid_argument("expert delivery: more than three CPU inputs");
+            throw std::invalid_argument("expert delivery: too many CPU inputs");
         }
         copies.source[0] = reinterpret_cast<const std::byte*>(ids);
         copies.target[0] = static_cast<std::byte*>(p.host_ids_mapped);

@@ -775,8 +775,9 @@ experts in RAM, a prompt of up to 64 tokens
 (`--expert-dma-share`, `--expert-cpu-threads`; at 9 to 64 tokens when the call's experts take the
 vector kernels, [GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)) computed from the stored blocks into the same
 2^-32 fixed-point sums
-as the GPU's, so outputs do not depend on the split. A model whose calls run on
-BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has no CPU share: the GPU copies every miss. On an
+as the GPU's, so outputs do not depend on the split. STQ experts have a CPU share in calls of up to
+eight tokens, with the GPU's bits. A model whose calls run on
+BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has none: the GPU copies every miss. On an
 RTX 3090 (370 W) with `--expert-cache-mib 3072` a prompt of 16 tokens answered after 124 ms instead of
 255 and one of 64 after 239 instead of 470; with 8,192 MiB after 69 and 138 instead of 128 and 230
 (medians of four texts, one request, December 27, 2026; "instead" is release 2026-12-26.21). At

@@ -72,9 +72,15 @@ public:
 
     // Whether a call of `tokens` tokens is one (ops::stq_products_supported).
     [[nodiscard]] bool decodes(int hidden, int width, int tokens, int top_k) const;
-    // The pairs' rows or their sum over x [tokens][hidden]. Takes scratch_bytes from `space`.
-    void decode(const DecodeCall& call, const __nv_bfloat16* x, const ops::StqProductPairs& pairs,
-                const ops::StqProductOut& out, WorkspaceArena& space, cudaStream_t stream) const;
+    // x [tokens][hidden] in the basis of the [gate; up] rows, which the call's products and the
+    // CPU's share of them (CpuExperts) read. Lies in `space`.
+    [[nodiscard]] ops::StqExpertInput input(const __nv_bfloat16* x, int tokens, int hidden,
+                                            WorkspaceArena& space, cudaStream_t stream) const;
+    // The pairs' rows or their sum over the tokens' `input`. With the input it takes scratch_bytes
+    // from `space`.
+    void decode(const DecodeCall& call, const ops::StqExpertInput& input,
+                const ops::StqProductPairs& pairs, const ops::StqProductOut& out,
+                WorkspaceArena& space, cudaStream_t stream) const;
 
     // Bytes of `scratch` below, 256-byte aligned, for a call of `tokens` tokens and `pairs` pairs
     // over tables of `experts` experts.
@@ -87,6 +93,9 @@ public:
     // out [pairs][hidden] <- the down rows over middle [pairs][width].
     void down_rows(const Call& call, const __nv_bfloat16* middle, float* out, void* scratch,
                    cudaStream_t stream) const;
+
+    [[nodiscard]] const RpbhInput& gate_up_basis() const { return gate_up_basis_; }
+    [[nodiscard]] const RpbhInput& down_basis() const { return down_basis_; }
 
 private:
     [[nodiscard]] ops::StqProductBanks decode_banks(const DecodeCall& call) const;

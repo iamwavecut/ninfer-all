@@ -827,7 +827,8 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   rounds decide whether it enters. A call of 9 to 64 tokens (decode, verification or a
   short prompt) has a CPU share when its experts take the vector kernels ([GGUF
   products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel copies every
-  miss.
+  miss. STQ experts share calls of up to eight tokens: the CPU reads the same rotated INT8 activation
+  as the GPU and adds the same integer products.
 - **Calls.** Vector decode and verification run the cached pairs, then the block's dense MLP
   while the rest arrive, then the rest; both expert stages add to one fixed-point sum, so outputs
   equal resident execution bit for bit. A prompt chunk runs the dense MLP while its experts

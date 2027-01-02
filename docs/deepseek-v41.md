@@ -641,6 +641,8 @@ own:
   ([Qwen3.8-Flash-Next's CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share) gives the IQ1_S, IQ1_M,
   IQ2_XXS, IQ2_XS and IQ2_S slice products). Integer sums do not depend on their order, so tokens, log
   probabilities and context states do not depend on the split, the share or the thread count.
+  STQ experts take the same steps in calls of up to eight tokens, over the GPU's rotated INT8
+  activation.
 - **Disk experts.** An expert the CPU computes from disk needs the same file read as a copied one,
   and on the host below every split of disk experts decoded slower than copying every miss
   ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#the-cpu-share-on-one-rtx-4090)). An RTX 5090 with 13% of

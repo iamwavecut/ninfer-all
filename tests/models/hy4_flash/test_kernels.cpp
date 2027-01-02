@@ -25,7 +25,8 @@
 #include "core/expert_delivery.h"
 #include "core/qtype.h"
 #include "largest_error.h"
-#include "models/hy4_flash/cpu_experts.h"
+#include "models/cpu_expert_inputs.h"
+#include "models/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
 #include "ninfer/ops/ngram_rows.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -1314,7 +1315,6 @@ std::vector<std::uint8_t> expert_blocks(QType q, int rows, int depth, std::mt199
 void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19937& rng,
                       cudaStream_t stream, std::optional<QType> up_type = std::nullopt) {
     namespace gguf     = ops::gguf;
-    namespace md       = models::hy4_flash;
     constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 64, distinct = 3;
     constexpr float limit = 10.0F;
     const int pairs       = tokens * kTopK;
@@ -1486,14 +1486,21 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
     std::size_t down_wrong = 0;
     for (std::size_t i = 0; i < sums; ++i) { down_wrong += down_sums[i] != whole[i] ? 1 : 0; }
 
-    md::CpuExperts cpu({md::CpuExpertLayer{gate_up_type, down_type, gu_row, dn_row, apart,
-                                           up_type.value_or(gate_up_type), up_row}},
-                       kLat, kWidth, kTopK, limit);
-    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
-    std::memcpy(inputs.data(), xq.data(), cpu.activation_bytes(0, tokens));
-    d_w.copy_to_host(inputs.data() + cpu.activation_bytes(0, tokens), cpu.weight_bytes(tokens));
-    d_scale.copy_to_host(inputs.data() + cpu.activation_bytes(0, tokens) + cpu.weight_bytes(tokens),
-                         md::CpuExperts::scale_bytes(tokens));
+    models::CpuExpertLayer layer;
+    layer.gate_up           = gate_up_type;
+    layer.down              = down_type;
+    layer.gate_up_row_bytes = gu_row;
+    layer.down_row_bytes    = dn_row;
+    layer.split             = apart;
+    layer.up                = up_type.value_or(gate_up_type);
+    layer.up_row_bytes      = up_row;
+    models::CpuExperts cpu({layer}, {kLat, kWidth, kTopK},
+                           {.formula = {.kind  = ops::StqActivation::Kind::ClampedSwiglu,
+                                        .limit = limit},
+                            .token_scales = true});
+    std::vector<std::byte> products(cpu.product_bytes());
+    const auto inputs = test::cpu_expert_inputs(
+        cpu.inputs(0, tokens, {.activation = xq.data(), .weights = static_cast<const float*>(d_w.p), .scales = static_cast<const float*>(d_scale.p)}));
     const auto on_cpu = [&](const std::vector<std::int32_t>& experts) {
         std::vector<std::vector<const std::byte*>> blobs;
         for (const std::int32_t e : experts) {
@@ -1562,7 +1569,6 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
 void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt19937& rng,
                           cudaStream_t stream) {
     namespace gguf     = ops::gguf;
-    namespace md       = models::hy4_flash;
     namespace stq      = test::stq;
     constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 40;
     constexpr float limit = 10.0F;
@@ -1637,22 +1643,22 @@ void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt1993
     std::vector<unsigned long long> gpu(sums), cpu_sums(sums);
     d_fixed.copy_to_host(gpu.data(), d_fixed.bytes);
 
-    md::CpuExpertLayer layer;
+    models::CpuExpertLayer layer;
     layer.gate_up = layer.up = layer.down = formats.front();
     layer.stq = models::StqCpuBases().experts(formats, formats, up_basis.input, down_basis.input,
                                               kLat, kWidth);
-    md::CpuExperts cpu({layer}, kLat, kWidth, kTopK, limit);
+    models::CpuExperts cpu({layer}, {kLat, kWidth, kTopK},
+                           {.formula = {.kind  = ops::StqActivation::Kind::ClampedSwiglu,
+                                        .limit = limit},
+                            .token_scales = true});
     require(cpu.supports(0), "the CPU takes STQ experts");
-    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
-    // The parts as the executor hands them to ExpertDelivery::begin.
-    std::byte* at     = inputs.data();
-    const auto append = [&](const void* data, std::size_t bytes) {
-        check_cuda_test(cudaMemcpy(at, data, bytes, cudaMemcpyDeviceToHost), "a CPU input");
-        at += bytes;
-    };
-    append(input.codes, std::size_t(tokens) * kLat);
-    append(input.scales, std::size_t(tokens) * 4);
-    append(d_w.p, cpu.weight_bytes(tokens));
+    std::vector<std::byte> products(cpu.product_bytes());
+    // The GPU's STQ products take no factor of the guard, so the CPU's must not either.
+    const std::vector<float> factors(std::size_t(tokens), 0.5F);
+    const auto inputs = test::cpu_expert_inputs(
+        cpu.inputs(0, tokens, {.stq     = input,
+                               .weights = static_cast<const float*>(d_w.p),
+                               .scales  = factors.data()}));
     std::vector<std::int32_t> active = ids;
     std::sort(active.begin(), active.end());
     active.erase(std::unique(active.begin(), active.end()), active.end());

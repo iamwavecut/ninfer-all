@@ -1,5 +1,7 @@
 #include "models/stq_cpu_experts.h"
 
+#include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "ops/moe_experts/stq_rows.h"
 
 #include <algorithm>
@@ -21,6 +23,12 @@ StqCpuExperts StqCpuBases::experts(std::span<const QType> gate_up, std::span<con
         out.down.push_back({down[e], ops::stq_expert_factor(down[e], width, down_basis)});
     }
     return out;
+}
+
+StqCpuExperts StqCpuBases::experts(const ExpertBanks& bank, const StqExperts& device, int hidden,
+                                   int width) {
+    return experts(bank.gate_up_formats, bank.down_formats, device.gate_up_basis(),
+                   device.down_basis(), hidden, width);
 }
 
 std::shared_ptr<const ops::StqCpuBasis> StqCpuBases::host(const RpbhInput& basis, int k) {

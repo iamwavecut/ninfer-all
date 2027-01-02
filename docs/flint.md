@@ -566,6 +566,7 @@ rounds and the growing KV):
   fixed-point sums, so outputs do not depend on the split. A call of 9 to 64 tokens (decode,
   verification or a short prompt) has a CPU share when its experts take the vector kernels ([GGUF
   products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel and every wider prompt chunk use the GPU.
+  STQ experts have a CPU share in calls of up to eight tokens, with the GPU's bits.
 - **Disk reads.** `--expert-mirror` spreads disk experts' reads over a second drive and
   `--expert-direct` lets the drive write them into device memory
   ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)).
