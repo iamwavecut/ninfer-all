@@ -36,6 +36,8 @@ struct Options {
     bool checkpoints{}, cuda_graphs{};
     // --interleave-prompts: prompt steps pause between their layers (Executor::Between).
     bool interleave_prompts{};
+    // Their memory may cost a prompt step some of its chunks; without it such a start fails.
+    bool pauses_may_narrow{};
     // Without it a prompt call takes one chunk, whatever memory is free (coded_span()).
     bool wide_spans = true;
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.

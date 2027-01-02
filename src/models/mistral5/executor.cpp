@@ -896,7 +896,12 @@ struct Core : Products {
         if (!model.banks.empty()) { list_stq_banks(); }
         // Two cards exchange a prompt a chunk at a time (run_overlapped()), so their spans borrow
         // nothing from the expert cache.
-        span_tokens = pipeline ? n : plan_span();
+        span_tokens = pipeline ? n : plan_span(options.interleave_prompts);
+        if (options.interleave_prompts && !options.pauses_may_narrow &&
+            plan_span(false) > span_tokens) {
+            throw DeviceMemoryExhausted("Mistral 5: the memory for the pauses of a prompt step "
+                                        "would narrow it");
+        }
         borrows     = !pipeline && growing &&
                   (span_tokens > n || kept_tokens < n || options.interleave_prompts);
         if (pipeline) { reserve(stage_input, span_tokens * span_row); }
@@ -1470,7 +1475,7 @@ struct Core : Products {
 
     // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit the device
     // beside two whole-layer banks and save more copies than they cost (core/prompt_span.h).
-    std::uint32_t plan_span() const {
+    std::uint32_t plan_span(bool pauses) const {
         const std::uint32_t chunk = options.prefill_chunk;
         if (chunk < 64) { return chunk; }
         if (model.banks.empty()) { return coded_span(); }
@@ -1479,7 +1484,7 @@ struct Core : Products {
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         // A wide chunk borrows its workspace with its rows (borrowed_bytes()).
         const std::uint64_t borrowed =
-            growing ? borrowed_bytes(chunk, options.interleave_prompts) + kKvHeadroom
+            growing ? borrowed_bytes(chunk, pauses) + kKvHeadroom
                     : chunk * std::uint64_t(span_row);
         const std::uint64_t fixed = launch_reserve() + borrowed + 2 * transfer_slot() * held +
                                     options.expert_cache_bytes.value_or(0);
@@ -3469,10 +3474,11 @@ struct Core : Products {
         GrowableRegion borrowed;
         Loan loan{*this, borrowed};
         if (lends || (borrows && input.size() > kept_tokens)) {
-            // While a pause will lend these rows to the other requests' work, the memory left for
-            // their attention caches stays reserved beside them.
-            const std::size_t reserve = launch_reserve() + (lends ? kKvHeadroom : 0);
-            borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())), reserve);
+            // While a pause will lend these rows to the other requests' work, the memory for their
+            // attention caches stays free beside them where the cache can lend that too.
+            const std::size_t bytes = borrowed_bytes(std::uint32_t(input.size()));
+            borrowed = lends ? borrow_paused_span(*delivery, bytes, launch_reserve(), kKvHeadroom)
+                             : borrow_span(*delivery, bytes, launch_reserve());
             if (!borrowed && input.size() > options.prefill_chunk) {
                 // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
                 // rows it may lend, down to chunk by chunk, which compute the same bits.
@@ -3483,14 +3489,6 @@ struct Core : Products {
                 step(slot, input.subspan(half), rows, first, verifies, more_work,
                      share_scale * double(input.size() - half) / whole);
                 return;
-            }
-            if (!borrowed && lends && input.size() <= options.prefill_chunk &&
-                input.size() > kept_tokens && kept_tokens < options.prefill_chunk) {
-                // The room kept free for other requests beside a paused span does not fit: run
-                // this chunk without pausing if its own workspace fits.
-                lends    = nullptr;
-                borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
-                                       launch_reserve());
             }
             if (borrowed && !lend_peers(std::uint32_t(input.size()))) {
                 give_back(borrowed);

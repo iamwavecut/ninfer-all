@@ -120,9 +120,8 @@ struct ExecutorOptions {
     // and the queries the square of its attention factor. The sliding-window blocks never see a
     // distance past their window and keep their rotation. Inactive keeps every rotation as is.
     ops::RopeYarn rope_yarn;
-    // --interleave-prompts: keep a prompt pass's residual and normalized rows outside the shared
-    // workspace so a nested decode or short prompt admitted between its layers cannot overwrite
-    // them, and disable prompt spans so a step stays within one chunk.
+    // Text prompt steps of kLendTokens tokens or more may pause between their blocks
+    // (Executor::Between).
     bool interleave_prompts = false;
 };
 
@@ -253,8 +252,8 @@ public:
     //
     // `between`, when non-null, is called after each layer of a plain-text prompt step (except its
     // last) with the share of the step's layers that layer completes. It may run other sequences'
-    // work, of kept_tokens() tokens a call at most; not `sequence`'s. The prompt's rows and masks
-    // survive that work, and the step continues after the callback.
+    // work, of kept_tokens() tokens a call at most; not `sequence`'s. The step keeps its rows in
+    // memory the expert cache lends it; one it lends none to runs without pausing.
     using Between = std::function<void(double share)>;
     // The fewest tokens of a prompt step that pauses between its layers.
     static constexpr std::uint32_t kLendTokens = 512;

@@ -851,26 +851,28 @@ void check_expert_route_bias(const EngineOptions& options) {
     }
 }
 
-void check_interleaved_prompts(const EngineOptions& options, const DeviceContext& device,
-                               std::string_view model, std::string_view unsupported) {
-    if (!options.interleave_prompts) { return; }
-    const auto refuse = [&](const std::string& why) {
-        throw std::invalid_argument(std::string(model) + ": --interleave-prompts " + why);
-    };
+bool interleaves_prompts(const EngineOptions& options, const DeviceContext& device,
+                         std::string_view model, std::string_view unsupported) {
+    if (!options.interleave_prompts.value_or(true)) { return false; }
+    std::string obstacle;
     if (options.tensor_parallel || device.size() != 1) {
-        refuse("pauses prompt steps on one device, not with pipeline stages or --tensor-parallel");
+        obstacle = "pauses prompt steps on one device, not with pipeline stages or --tensor-parallel";
+    } else if (options.expert_residency == ExpertResidency::Device) {
+        obstacle = "needs routed experts off the GPU (--expert-residency host|disk)";
+    } else if (options.expert_cache_bytes || options.kv_page_budget_mib != 0) {
+        obstacle = "runs beside the automatic expert cache, which lends a paused step its memory: no "
+                   "--expert-cache-mib or --kv-page-budget";
+    } else if (vmm::granularity(device.rank(0).device) == 0) {
+        obstacle = "needs the device's virtual memory management, by which the expert cache lends "
+                   "memory";
+    } else if (options.max_concurrency < 2) {
+        obstacle = "needs a second request to let in (--max-concurrency 2 or more)";
+    } else if (!unsupported.empty()) {
+        obstacle = "does not run beside " + std::string(unsupported);
     }
-    if (options.expert_residency == ExpertResidency::Device) {
-        refuse("needs routed experts off the GPU (--expert-residency host|disk)");
-    }
-    if (options.expert_cache_bytes || options.kv_page_budget_mib != 0) {
-        refuse("runs beside the automatic expert cache, which lends a paused step its memory: no "
-               "--expert-cache-mib or --kv-page-budget");
-    }
-    if (options.max_concurrency < 2) {
-        refuse("needs a second request to let in (--max-concurrency 2 or more)");
-    }
-    if (!unsupported.empty()) { refuse("does not run beside " + std::string(unsupported)); }
+    if (obstacle.empty()) { return true; }
+    if (!options.interleave_prompts) { return false; }
+    throw std::invalid_argument(std::string(model) + ": --interleave-prompts " + obstacle);
 }
 
 bool ModelInstance::suspendable() const noexcept {

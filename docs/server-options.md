@@ -204,9 +204,9 @@ Decode rounds that run before each prefill chunk while other requests generate, 
 
 #### `--interleave-prompts`
 
-`--interleave-prompts` · **Default** off
+`--interleave-prompts | --no-interleave-prompts` · **Default** on wherever it can run
 
-A prompt step of 512 tokens or more pauses between its layers while another request is generating, so that the other requests run there instead of waiting out the whole step; alone, a step wider than a prompt chunk of Mistral 5 or DeepSeek-V4.1 pauses too. For Mistral 5, DeepSeek-V4.1, Flint, Gemma 4 26B-A4B, Inkling 2 and Hy4-Flash on one device with host or disk experts (`--expert-residency host|disk`) and `--max-concurrency` 2 or more. Refused for other models, with `--expert-cache-mib`, `--kv-page-budget` or sealed KV, and beside the drafters that [execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt) names. Prompts carrying images or video do not pause.
+A prompt step of 512 tokens or more pauses between its layers while another request generates, and one of more than 2,048 tokens also while its request runs alone, so that the other requests run there instead of waiting out the whole step. For Mistral 5, DeepSeek-V4.1, Flint, Gemma 4 26B-A4B, Inkling 2 and Hy4-Flash on one device with host or disk experts (`--expert-residency host|disk`) and `--max-concurrency` 2 or more, without `--expert-cache-mib` and `--kv-page-budget`. Elsewhere the server runs without pauses, and `--interleave-prompts` refuses to start; [execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt) lists the drafters and KV formats that exclude it. Prompts carrying images or video do not pause.
 
 #### `--prefill-stall-budget-ms`
 

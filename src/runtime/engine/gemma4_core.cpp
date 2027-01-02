@@ -105,7 +105,6 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                     "drafter (--spec dspine --draft-model) or the artifact's "
                                     "DFlash or DSpark drafter (--spec dflash, --spec dspark)");
     }
-    check_interleaved_prompts(options, device, "Gemma 4", block ? "a masked-block drafter" : "");
     if ((mtp || block) && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument(std::string("Gemma 4: --spec ") + spec +
                                     " requires --draft-tokens in [1,7]");
@@ -161,15 +160,13 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
-    if (options.interleave_prompts) {
-        const auto text_config = models::gemma4::parse_text_config(
-            reader.directory().component("text").config);
-        if (!text_config.moe) {
-            throw std::invalid_argument(
-                "Gemma 4: --interleave-prompts requires a routed-expert (MoE) artifact; dense "
-                "Gemma 4 does not pause between layers");
-        }
-    }
+    const bool moe =
+        models::gemma4::parse_text_config(reader.directory().component("text").config).moe;
+    const bool interleaves =
+        interleaves_prompts(options, device, "Gemma 4",
+                            block  ? "a masked-block drafter"
+                            : !moe ? "a dense model, which has no expert cache to lend memory"
+                                   : "");
     const auto cache_rates = install_device_route_profile_for(
         options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
@@ -270,7 +267,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
     executor.expert_map         = hybrid.map;
     executor.sampled_drafts     = options.gumbel_sampling;
-    executor.interleave_prompts = options.interleave_prompts;
+    executor.interleave_prompts = interleaves;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // for the full-attention blocks, the assistant's included; linear position interpolation is
     // refused. Google publishes no extension of this model's 262,144-token window, so YaRN here is
@@ -319,7 +316,6 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
             } catch (const models::gemma4::InsufficientMemory& error) {
                 if (chunk != 512) { continue; }
                 if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
-                    options.interleave_prompts ||
                     model->expert_banks().empty() || executor.expert_cache_bytes ||
                     executor.kv_page_budget_bytes) {
                     throw;

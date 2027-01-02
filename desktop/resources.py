@@ -120,7 +120,7 @@ conditional = {
     "draft": "draft-tokens draft-experts draft-confidence ngram-draft-tokens",
     "cache": "kv-capacity host-cache-mib expert-prefill-buffers progress-anchor-tokens long-anchor-spacing",
     "concurrency": "max-pending-requests prefill-stall-budget-ms device-state-slots "
-                   "max-private-continuations max-shared-prefixes kv-lease-growth",
+                   "max-private-continuations max-shared-prefixes kv-lease-growth interleave-prompts",
     "memory": "expert-host-mib expert-locked-mib cuda-graph-allowance-mib device-snapshot-slots",
     "preset": "post-thinking-temperature post-thinking-top-p post-thinking-top-k post-thinking-sampler",
     "disabled": "stats-port request-log-jsonl draft-tree draft-min-joint-p expert-tail-skip "

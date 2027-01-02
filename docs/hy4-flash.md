@@ -319,14 +319,11 @@ whole time. STQ experts give the same bits with and without
 the share. GGUF experts take the vector kernels in these calls and the matrix kernels otherwise ([GGUF
 products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)), which round differently.
 
-With `--interleave-prompts`, Hy4-Flash on one device with host or disk experts
-(`--expert-residency host` or `disk`, without `--expert-cache-mib`) pauses its prompt steps between
-blocks so other requests can run there. Its KV caches are fixed, and it needs no VMM. It needs
-`--max-concurrency` at least 2 and supports `--spec none` or context lookup (`--lookup-ngram N`);
-the DFly2 drafter, `--kv-page-budget`, device experts, fixed expert caches and multi-device runs
-are refused at startup. Prompt spans stay off while the option is on, and image prompts do not
-pause. Without `--spec` the server then drafts by context lookup alone, also where the artifact
-carries DFly2 ([execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+On one device with host or disk experts and `--max-concurrency` 2 or more, a prompt step pauses
+between its blocks, so that the other requests run there ([execution
+behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt)).
+`--no-interleave-prompts` turns the pauses off. Image prompts, and runs with `--expert-cache-mib`,
+read their steps without pauses.
 
 With `--tensor-parallel`, experts in host memory or files are divided too: each device serves a run of
 consecutive experts of every block from its own cache, over its own bus and with its own CPU threads

@@ -4,10 +4,11 @@
 #include "runtime/engine/prefill_policy.h"
 
 #include <algorithm>
-#include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -18,6 +19,15 @@ namespace ninfer::runtime {
 // A prompt step of this length or less may advance between another prompt's layers.
 inline constexpr std::uint32_t kBetweenPromptTokens = 8192;
 inline constexpr std::uint32_t kBetweenStepTokens   = 2048;
+
+// The most tokens a prompt may have left for its next step to share a pass with other prompts'.
+// Such a pass does not pause, so with pauses a longer prompt reads on its own: beside a decoding
+// request from kBetweenStepTokens, otherwise from one prompt chunk.
+[[nodiscard]] constexpr std::uint32_t shared_pass_tokens(bool interleave, bool decoding,
+                                                         std::uint32_t chunk) {
+    if (!interleave) { return std::numeric_limits<std::uint32_t>::max(); }
+    return decoding ? std::min(chunk, kBetweenStepTokens) : chunk;
+}
 
 // What a family executor offers the shared prompt interleaver. The seam keeps the family-specific
 // memory work in the executor and the scheduling decisions here, where host tests can drive them
@@ -116,38 +126,57 @@ template <class Between, class Handler>
     return Between(std::forward<Handler>(handler));
 }
 
-// Pause state of one SequenceCore worker. The accounting is host-only so it can be tested with
-// mock executors: share_paused is the fraction of a prompt step's layers that ran inside pauses,
-// rounds_due is the fractional decode-round credit those pauses earned, and decode_owed is the
-// whole rounds a step could not run before its borrowed memory came back.
+// Pause state of one SequenceCore worker. A prompt step waits for its decode rounds whether it
+// pauses or not (SequenceCore::decode_rounds_before), a short prompt's step at a pause too, and the
+// rounds that run between its layers count towards the next step's: the decoding requests are never
+// behind what they had without the pauses, and the prompt pays only for the rounds inside its last
+// step and for the short prompts that go first. The rounds keep the decoding requests' tokens coming
+// and no more: a round inside a step runs beside an expert cache that has lent the step its memory,
+// and a prompt of one step waits for every one of them.
 struct InterleaveState {
+    using Clock = std::chrono::steady_clock;
+    // The step runs at least this many times as long as the last round before the next one.
+    static constexpr int kStepPerRound = 3;
+
     bool between = false;
     bool between_decode_error = false;
-    double rounds_due = 0.0;
-    double share_paused = 0.0;
-    std::uint32_t decode_owed = 0;
+    double round_due = 0.0;     // the part of a round that the layers since the last one have earned
+    Clock::time_point resumed;  // when the step began, or went on after a round
+    Clock::duration round{};    // the last round's time
 
-    void begin_prompt_step() noexcept { share_paused = 0.0; }
+    void begin_prompt_step(Clock::time_point now) noexcept {
+        round_due = 0.0;
+        resumed   = now;
+    }
 
     void reset_after_recovery() noexcept {
-        rounds_due = 0.0;
-        decode_owed = 0;
+        round_due = 0.0;
         between_decode_error = false;
     }
 
-    void paused(double share, std::uint32_t due_rounds) noexcept {
-        share_paused += share;
-        rounds_due += share * double(due_rounds);
+    // After `share` of the layers of a step that waits for `rounds` decode rounds.
+    void paused(double share, std::uint32_t rounds) noexcept {
+        round_due = std::min(round_due + share * double(rounds), 1.0);
     }
 
-    void no_decoders() noexcept { rounds_due = 0.0; }
+    [[nodiscard]] bool has_due_round(Clock::time_point now) const noexcept {
+        return round_due >= 1.0 - 1e-9 && now - resumed >= kStepPerRound * round;
+    }
 
-    [[nodiscard]] bool has_due_round() const noexcept { return rounds_due >= 1.0; }
+    // A decode round took from `from` to `to`, inside a step or between two: the last one says how
+    // long the next will take, so one slow round (a first graph, cold experts) is soon forgotten.
+    void timed_round(Clock::time_point from, Clock::time_point to) noexcept { round = to - from; }
 
-    void spend_round() noexcept { rounds_due -= 1.0; }
+    void ran_round(Clock::time_point to) noexcept {
+        round_due = 0.0;
+        resumed   = to;
+    }
+
+    // Admissions and another prompt's step at a pause are not the paused step's own time.
+    void ran_others(Clock::duration time) noexcept { resumed += time; }
 
     void decode_failed() noexcept {
-        rounds_due = 0.0;
+        round_due = 0.0;
         between_decode_error = true;
     }
 
@@ -156,34 +185,6 @@ struct InterleaveState {
         between_decode_error = false;
         return true;
     }
-
-    // The next decode tile did not fit beside the paused prompt's borrowed span. Owe the whole
-    // rounds due, leaving the fraction for the next pause.
-    void headroom_refused() noexcept {
-        const auto owed = static_cast<std::uint32_t>(rounds_due);
-        decode_owed += owed;
-        rounds_due -= double(owed);
-    }
-
-    // Whole decode rounds a finished prompt step still owes because `share_paused` of its layers
-    // ran inside pauses and earned no decoding.
-    [[nodiscard]] std::uint32_t missing_rounds(std::uint32_t done,
-                                               std::uint32_t due_rounds) const noexcept {
-        if (done == 0) { return 0; }
-        const double missing = std::clamp(1.0 - share_paused, 0.0, 1.0);
-        if (missing <= 1e-6) { return 0; }
-        return static_cast<std::uint32_t>(std::ceil(missing * double(due_rounds)));
-    }
-
-    void owe(std::uint32_t count) noexcept { decode_owed += count; }
-
-    [[nodiscard]] bool take_owed() noexcept {
-        if (decode_owed == 0) { return false; }
-        --decode_owed;
-        return true;
-    }
-
-    void clear_owed() noexcept { decode_owed = 0; }
 };
 
 // Whether every ready decoder's next tile fits beside what a paused prompt has borrowed. Families

@@ -143,12 +143,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                     "eagle3");
     }
     const auto ink_kv = models::inkling2::kv_format(options.kv_cache);
-    check_interleaved_prompts(
-        options, device, "Inkling 2",
-        ink_kv.sealed()                                     ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
-        : dspine || dspark || dflash2 || eagle3             ? "a drafter"
-        : options.loop_depth.cd_omega.value_or(0.0F) != 0.0F ? "LoopCD (--loop-cd-omega)"
-                                                             : "");
+    const bool interleaves =
+        interleaves_prompts(options, device, "Inkling 2",
+                            ink_kv.sealed() ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)" : "");
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
@@ -283,7 +280,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.kv_transforms = options.kv_transforms;
     executor.kv_cache      = options.kv_cache;
     executor.paged_kv_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
-    executor.interleave_prompts = options.interleave_prompts;
+    executor.interleave_prompts = interleaves;
     executor.loop_kv       = options.loop_kv;
     executor.loop_cd_omega = options.loop_depth.cd_omega.value_or(0.0F);
     executor.loop_cd_mode  = options.loop_depth.cd_mode;
@@ -379,7 +376,6 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
             } catch (const models::inkling2::InsufficientMemory& error) {
                 if (chunk != 512) { continue; }
                 if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
-                    options.interleave_prompts ||
                     model->expert_banks().empty() || executor.expert_cache_bytes ||
                     executor.paged_kv_budget_bytes) {
                     throw;

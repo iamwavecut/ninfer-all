@@ -7,6 +7,7 @@
 #include "core/vmm.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace ninfer {
 
@@ -77,6 +78,12 @@ GrowableRegion borrow_span(ExpertDelivery& delivery, std::size_t bytes, std::siz
     if (loan_fits(bytes, reserve)) { span = loan_region(bytes); }
     if (!span) { delivery.grow_cache(); }
     return span;
+}
+
+GrowableRegion borrow_paused_span(ExpertDelivery& delivery, std::size_t bytes, std::size_t reserve,
+                                  std::size_t headroom) {
+    GrowableRegion span = borrow_span(delivery, bytes, reserve + headroom);
+    return span ? std::move(span) : borrow_span(delivery, bytes, reserve);
 }
 
 void return_span(ExpertDelivery& delivery, GrowableRegion& borrowed, cudaStream_t stream) {

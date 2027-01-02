@@ -117,10 +117,11 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     "--draft-min-p only with --spec dspine");
     }
     const models::flint::KvFormat flint_kv = models::flint::kv_format(options.kv_cache);
-    check_interleaved_prompts(options, device, "Flint",
-                              flint_kv.sealed() ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
-                              : dspine          ? "the DSpine drafter"
-                                                : "");
+    const bool interleaves =
+        interleaves_prompts(options, device, "Flint",
+                            flint_kv.sealed() ? "sealed KV (--kv-dtype sk4v4, sk4v2, sk2v2)"
+                            : dspine          ? "the DSpine drafter"
+                                              : "");
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
@@ -225,7 +226,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.kv_transforms = options.kv_transforms;
     executor.kv_cache           = options.kv_cache;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
-    executor.interleave_prompts = options.interleave_prompts;
+    executor.interleave_prompts = interleaves;
     // The full-attention blocks carry no rotation and the sliding ones never rotate a distance past
     // their window, so no position takes scaling.
     if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {
@@ -273,7 +274,6 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
             } catch (const models::flint::InsufficientMemory& error) {
                 if (chunk != 512) { continue; }
                 if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
-                    options.interleave_prompts ||
                     model->expert_banks().empty() || executor.expert_cache_bytes ||
                     executor.kv_page_budget_bytes) {
                     throw;

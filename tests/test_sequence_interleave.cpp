@@ -2,6 +2,7 @@
 #include "ninfer/request.h"
 
 #include <cstdint>
+#include <chrono>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -191,6 +192,11 @@ int main() {
                           "a lone prompt paused at kept_tokens 2048");
         failures += check(Traits::interleaves(true, false, 2, true, false, 2049, false, executor),
                           "a lone prompt above kept_tokens 2048 did not pause");
+        failures += check(ninfer::runtime::shared_pass_tokens(true, true, 8192) == 2048 &&
+                              ninfer::runtime::shared_pass_tokens(true, true, 1024) == 1024 &&
+                              ninfer::runtime::shared_pass_tokens(true, false, 8192) == 8192 &&
+                              ninfer::runtime::shared_pass_tokens(false, true, 2048) > 1U << 20,
+                          "which prompts may share a pass that does not pause");
         failures += check(!InterleaveTraits<NoPauseExecutor>::kPauses &&
                               !InterleaveTraits<NoPauseExecutor>::interleaves(
                                   true, false, 2, true, false, 4096, true, NoPauseExecutor{}),
@@ -251,46 +257,43 @@ int main() {
                           "between headroom checked memory with no ready decoder");
     }
 
-    // Pause accounting: share, due rounds, headroom refusal, owed drain, and missing rounds.
+    // Decode rounds inside a prompt step: each is earned by the step's layers, at most one a pause,
+    // and waits until the step has run kStepPerRound times as long as the last one.
     {
+        using namespace std::chrono_literals;
         InterleaveState state;
-        state.begin_prompt_step();
-        state.paused(0.5, 4);
-        failures += check(state.share_paused == 0.5 && state.rounds_due == 2.0 &&
-                              state.has_due_round(),
-                          "one pause did not earn its share of decode rounds");
-        state.spend_round();
-        failures += check(state.rounds_due == 1.0 && state.has_due_round(),
-                          "spending a decode round lost the wrong credit");
-        state.paused(0.25, 4); // rounds_due = 2.0, share = 0.75
-        state.headroom_refused();
-        failures += check(state.decode_owed == 2 && state.rounds_due == 0.0 &&
-                              state.share_paused == 0.75,
-                          "headroom refusal did not owe the whole rounds and keep the fraction");
-        failures += check(state.take_owed() && state.decode_owed == 1,
-                          "the first owed decode round did not drain");
-        failures += check(state.take_owed() && state.decode_owed == 0 && !state.take_owed(),
-                          "the owed decode rounds did not drain to zero");
+        const InterleaveState::Clock::time_point start{};
+        state.begin_prompt_step(start);
+        failures += check(!state.has_due_round(start), "a step earned a round before its layers ran");
+        state.paused(0.125, 4);
+        failures += check(!state.has_due_round(start + 1s), "half a round was due");
+        state.paused(0.125, 4);
+        failures += check(state.has_due_round(start + 1s), "the layers' round was not due");
+        state.paused(0.5, 400);
+        failures += check(state.round_due == 1.0, "a pause earned more than one round");
+        state.timed_round(start + 1s, start + 1s + 10ms);
+        state.ran_round(start + 1s + 10ms);
+        failures += check(!state.has_due_round(start + 2s), "a round was due twice");
         state.paused(0.25, 4);
-        state.no_decoders();
-        failures += check(state.rounds_due == 0.0,
-                          "no ready decoder must clear fractional rounds due");
-
-        state.begin_prompt_step();
-        state.paused(0.25, 4);
-        failures += check(state.missing_rounds(2048, 4) == 3,
-                          "missing_rounds must owe the unpaused share, rounded up");
-        state.paused(0.35, 4);
-        failures += check(state.missing_rounds(2048, 4) == 2,
-                          "missing_rounds must add partial shares across pauses");
-        failures += check(state.missing_rounds(0, 4) == 0,
-                          "a zero-token step must owe no decode rounds");
-        state.share_paused = 1.0;
-        failures += check(state.missing_rounds(2048, 4) == 0,
-                          "a fully paused step must owe no decode rounds");
-        state.begin_prompt_step();
-        failures += check(state.missing_rounds(2048, 4) == 4,
-                          "a lone-start step with no pauses must owe the whole due count");
+        failures += check(!state.has_due_round(start + 1s + 39ms) &&
+                              state.has_due_round(start + 1s + 40ms),
+                          "a round did not wait for its share of the step");
+        // Another prompt's step at a pause is not the paused step's time.
+        state.ran_others(20ms);
+        failures += check(!state.has_due_round(start + 1s + 59ms) &&
+                              state.has_due_round(start + 1s + 60ms),
+                          "another prompt's step earned a round");
+        // One slow round is forgotten after the next, which may run between two steps.
+        state.timed_round(start, start + 2s);
+        failures += check(!state.has_due_round(start + 2s), "a round followed a slow one at once");
+        state.timed_round(start, start + 10ms);
+        failures += check(state.has_due_round(start + 2s), "a slow round was not forgotten");
+        state.begin_prompt_step(start + 2s);
+        failures += check(!state.has_due_round(start + 3s),
+                          "a round that the last step earned was due in the next one");
+        for (int layer = 0; layer < 30; ++layer) { state.paused(1.0 / 30, 1); }
+        failures += check(state.has_due_round(start + 3s),
+                          "a whole step did not earn the one round it waits for");
     }
 
     // Exception ownership: a nested decode error escapes the paused prompt without failing it;
@@ -301,7 +304,7 @@ int main() {
         try {
             run_between_decode(state, [] { throw std::runtime_error("decode failed"); });
         } catch (const std::runtime_error&) { threw = true; }
-        failures += check(threw && state.between_decode_error && state.rounds_due == 0.0,
+        failures += check(threw && state.between_decode_error && state.round_due == 0.0,
                           "nested decode error was not marked and rethrown");
 
         bool fail_called = false;

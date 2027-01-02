@@ -370,15 +370,6 @@ struct LoopSegment {
     ops::LoopLaneOmega lanes;
 };
 
-// What a prompt call pauses for (Executor::Between), and its part of the caller's call, whose halves
-// run apart where the cache cannot lend the whole call's rows.
-struct Pauses {
-    const Executor::Between* between = nullptr;
-    double part                      = 1.0;
-    [[nodiscard]] Pauses of(double share) const { return {between, part * share}; }
-    explicit operator bool() const { return between != nullptr; }
-};
-
 } // namespace
 
 struct Executor::Impl {
@@ -926,7 +917,12 @@ struct Executor::Impl {
         }
         kv_backed = kv_fixed;
         decode_splits = std::clamp(2 * sms / (heads / 16), 1, 40);
-        span_tokens = plan_span();
+        span_tokens = plan_span(options.interleave_prompts);
+        if (options.interleave_prompts && !options.pauses_may_narrow &&
+            plan_span(false) > span_tokens) {
+            throw InsufficientMemory("DeepSeek-V4.1: the memory for the pauses of a prompt step "
+                                     "would narrow it");
+        }
         const std::size_t rows = staging_rows();
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
@@ -2535,13 +2531,14 @@ struct Executor::Impl {
     // (kSpanChunks, 4 or 2, within max_context) whose span buffers (in rank 0's workspace, or
     // borrowed from its elastic cache for each span) and staging fit the device beside two
     // whole-layer banks and save more copies than they cost (core/prompt_span.h).
-    [[nodiscard]] std::uint32_t plan_span() const {
+    [[nodiscard]] std::uint32_t plan_span(bool pauses) const {
         const auto& banks = model.expert_banks();
         if (banks.empty()) { return 0; }
         const bool empty_root     = !expert_ranges.empty() && expert_ranges[0].second == 0;
         const std::uint64_t chunk = plan_workspace(0), bank = empty_root ? 0 : bank_bytes();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        if (!pauses) { free += paused.taps.bytes; }
         const std::uint64_t fixed =
             chunk + launch_reserve() + (growing ? kKvHeadroom : 0) + 2 * bank +
             (empty_root ? growable()
@@ -2555,7 +2552,7 @@ struct Executor::Impl {
                                     delivery_metadata() + options.expert_cache_bytes.value_or(0);
         const std::uint64_t input =
             8 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) * engram_row_bytes : 0);
-        const std::uint64_t row = 4 + input * (options.interleave_prompts ? 2 : 1);
+        const std::uint64_t row = 4 + input * (pauses ? 2 : 1);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const auto tokens = std::uint32_t(std::min<std::uint64_t>(
                 options.max_context, std::uint64_t(chunks) * options.prefill_chunk));
@@ -5073,7 +5070,7 @@ struct Executor::Impl {
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::uint32_t logit_column = 0,
                  std::span<const ImageRows> images = {}, std::uint32_t state_at = 0,
-                 NextPromptCall next = {}, Pauses pauses = {}) {
+                 NextPromptCall next = {}, PromptPauses pauses = {}) {
         const int t = int(tokens.size());
         if (pauses && (!options.interleave_prompts || span_borrow_bytes == 0 || !images.empty() ||
                        tokens.size() < Executor::kLendTokens)) {
@@ -5140,7 +5137,7 @@ struct Executor::Impl {
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                       std::uint32_t state_at = 0, NextPromptCall next = {},
-                      const ScoreRows& score = {}, const Pauses& pauses = {}) {
+                      const ScoreRows& score = {}, const PromptPauses& pauses = {}) {
         const int n = int(tokens.size());
         const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
         if (sequence >= options.sequences || n <= 0 ||
@@ -5156,10 +5153,9 @@ struct Executor::Impl {
         GrowableRegion borrowed;
         Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
-            // Beside a paused call the other sequences' caches may still grow, where there is room.
             const std::size_t bytes = span_buffers(std::size_t(n));
-            if (pauses) { borrowed = borrow_span(*delivery, bytes, launch_reserve() + kKvHeadroom); }
-            if (!borrowed) { borrowed = borrow_span(*delivery, bytes, launch_reserve()); }
+            borrowed = pauses ? borrow_paused_span(*delivery, bytes, launch_reserve(), kKvHeadroom)
+                              : borrow_span(*delivery, bytes, launch_reserve());
             if (!borrowed && pauses && std::uint32_t(n) <= options.prefill_chunk) {
                 // A chunk that the cache cannot lend its rows' memory runs in the workspace.
                 forward(sequence, tokens, logit_rows, 0, images, state_at, next);
@@ -5260,7 +5256,7 @@ struct Executor::Impl {
             row_tokens = nullptr;
             {
                 const PausedRows others_rows(*this, true);
-                (*pauses.between)(share * pauses.part);
+                pauses.run(share);
             }
             prompt_pass = true;
             workspace->reset();

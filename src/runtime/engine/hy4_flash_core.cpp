@@ -124,7 +124,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("Hy4-Flash stores its compressed MLA KV latents in F16 "
                                     "(--kv-dtype bf16 or fp16 only)");
     }
-    check_interleaved_prompts(options, device, "Hy4-Flash", dfly2 ? "the DFly2 drafter" : "");
+    const bool interleaves = interleaves_prompts(options, device, "Hy4-Flash");
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
@@ -296,7 +296,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         executor.sequences > 1 && std::max(drafter_drafts, lookups.rows) != 0 ? 8 : 0;
     executor.kv_page_budget_bytes      = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
-    executor.interleave_prompts        = options.interleave_prompts;
+    executor.interleave_prompts        = interleaves;
     executor.expert_dma_share          = hybrid.dma_share;
     if (offload) { executor.expert_split = options.tensor_split; }
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
