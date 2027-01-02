@@ -92,7 +92,8 @@ struct Q8Run {
         return out;
     }
 
-    // The values rounded to BF16 using exact FP32 magic-bias (0 ULP) and 16-byte STS.128 stores.
+    // The values rounded to BF16. 2^23 + 128 + q in the bits of an FP32 number turns a byte into its
+    // value without an integer conversion, exactly; whole 16-byte vectors store without conflicts.
     __device__ __forceinline__ void store(void* at) const {
         auto* out = reinterpret_cast<uint4*>(at);
 #pragma unroll
@@ -266,13 +267,13 @@ __global__ void __launch_bounds__(256)
 
 // Block (32 rows, 256 of their inputs, 64 tokens): every weight and activation is in flight at
 // once. Its partial sums go to `partial` [rank, tokens, inputs / 256]; the activation adds them in
-// order. Swizzling 16-byte chunks by `(row & 7)` removes the +16B/row pad so 96 rows fit in 48 KiB
-// (2 CTAs/SM on 100 KiB consumer SMs instead of 1 CTA/SM at 49.5 KiB).
+// order. A row's 16-byte pieces change places by its low three bits, which keeps the banks apart
+// without a pad: 96 rows fit in 48 KiB, so two blocks share an SM of 100 KiB.
 constexpr int kDownRows = 32;
 constexpr int kDownK    = 256;
 constexpr int kDownTile = 64;
 
-constexpr int kDownStride = kDownK * 2; // 512 bytes = 32 x 16-byte chunks
+constexpr int kDownStride = kDownK * 2;
 
 constexpr int down_bytes(int tokens) { return (kDownRows + tokens) * kDownStride; }
 
