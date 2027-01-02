@@ -1264,12 +1264,57 @@ void load_case(const char* name, KvCoding coding, std::mt19937& rng, int prefix 
     report(wrong == 0, std::string(name) + " kv_load slots [17, 260): wrong " + std::to_string(wrong));
 }
 
+// Commits the branch 0 -> 2 -> 4 -> 5 in planes of every row size, linear and in a ring that wraps
+// inside the branch, and checks each byte, those outside the kept rows included.
+void compact_tree_case() {
+    constexpr int kHeads = 2, kSlots = 12;
+    k::TreeCommit tree{};
+    tree.base        = 9;
+    tree.heads       = kHeads;
+    const int path[] = {0, 2, 4, 5};
+    tree.count       = int(std::size(path));
+    std::copy_n(path, tree.count, tree.path);
+    std::vector<DeviceBuffer> buffers;
+    std::vector<std::vector<std::uint8_t>> expected;
+    for (const int row : {2, 4, 8, 32, 64, 128, 256}) {
+        for (const int ring : {0, kSlots}) {
+            const int slots = ring != 0 ? ring : tree.base + 7, head = slots * row + 16;
+            std::vector<std::uint8_t> bytes(std::size_t(head) * kHeads);
+            for (std::size_t i = 0; i < bytes.size(); ++i) {
+                bytes[i] = std::uint8_t((17 * i + expected.size()) % 251);
+            }
+            buffers.push_back(upload(bytes));
+            tree.planes[tree.blocks++] = {ptr<std::uint8_t>(buffers.back()), head, row, ring};
+            const auto original        = bytes;
+            for (int h = 0; h < kHeads; ++h) {
+                for (int i = 1; i < tree.count; ++i) {
+                    const auto at = [&](int node) {
+                        return std::ptrdiff_t(h) * head +
+                               std::ptrdiff_t((tree.base + node) % slots) * row;
+                    };
+                    std::copy_n(original.begin() + at(path[i]), row, bytes.begin() + at(i));
+                }
+            }
+            expected.push_back(std::move(bytes));
+        }
+    }
+    k::compact_tree(tree, nullptr);
+    check(cudaDeviceSynchronize(), "compact_tree");
+    bool same = true;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        same = same && download<std::uint8_t>(buffers[i], expected[i].size()) == expected[i];
+    }
+    report(same, "a tree commit moves the kept rows of every size and nothing else");
+}
+
 void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool rotated,
                           const std::vector<int>& positions, const std::vector<int>& sequences,
-                          int splits, std::mt19937& rng, KvTransforms transform = {}) {
+                          int splits, std::mt19937& rng, KvTransforms transform = {},
+                          const std::vector<std::vector<int>>& paths = {}) {
     const int b = int(positions.size());
-    Plane kp(key, 2, *std::max_element(positions.begin(), positions.end()) + 1, rotated),
-        vp(value, 2, kp.slots);
+    const int slots = paths.empty() ? *std::max_element(positions.begin(), positions.end()) + 1
+                                    : positions.front() + b;
+    Plane kp(key, 2, slots, rotated), vp(value, 2, kp.slots);
     std::vector<bool> written;
     kp.width = transform.hadamard;
     if (transform.keys()) { kp.enable_center(32); }
@@ -1285,6 +1330,12 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
                  partial(k::decode_attention_workspace_floats(b, kQuery, splits) * 4),
                  out(std::size_t(b) * kQuery * kD * 2);
     k::DecodeAttentionArgs a;
+    std::vector<std::int32_t> masks(b);
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        for (int ancestor : paths[i]) { masks[i] |= 1 << ancestor; }
+    }
+    DeviceBuffer dm = upload(masks);
+    if (!paths.empty()) { a.paths = ptr<std::int32_t>(dm); }
     a.q           = ptr<float>(dq);
     a.k_plane     = kp.view();
     a.v_plane     = vp.view();
@@ -1325,7 +1376,8 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
     const double rms = attention_error(
         b, positions, 0, 0, q, gates, scale, got,
         [&](int s, int kv, int slot, int i) { return hk.half(kp.row(s, kv, slot), i); },
-        [&](int s, int kv, int slot, int i) { return hv.half(vp.row(s, kv, slot), i); }, seqs);
+        [&](int s, int kv, int slot, int i) { return hv.half(vp.row(s, kv, slot), i); }, seqs,
+        paths);
     report(rms < 6e-3, std::string(name) + " decode_attention rows " + std::to_string(b) +
                            " splits " + std::to_string(splits) + " rms " + num(rms));
     bool refused = false;
@@ -1388,6 +1440,9 @@ int main() {
         const std::vector<std::vector<int>> paths{
             {0}, {0, 1}, {0, 2}, {0, 1, 3}, {0, 2, 4}, {0, 2, 4, 5}};
         attention_case({0, 0, 1, {0, 1, 1, 2, 2, 3}, 6, paths}, rng);
+        plane_attention_case("MXFP8 mixed sequences", KvCoding::Mxfp8, KvCoding::Mxfp8, false,
+                             {4, 5, 48, 49, 6}, {0, 0, 1, 1, 0}, 12, rng);
+        compact_tree_case();
         attention_case({2560, kWindow, 16, {2558, 2559, 2559, 2560, 2560, 2561}, 6, paths}, rng);
         attention_case({2560, kWindow, 16, {0}}, rng);
         attention_case({2560, kWindow, 16, {5, 2047}}, rng);
@@ -1457,6 +1512,13 @@ int main() {
               std::tuple{"rk4v4-e8", KvCoding::Int4E8, KvCoding::Int4G32, true},
               std::tuple{"rk2v4-e8", KvCoding::RootE8, KvCoding::Int4G32, true}}) {
             plane_attention_case(name, key, value, rotated, {0, 900}, {0, 1}, 1, rng);
+            // A tree's rows, whose depth and slot differ, over a short history and across a tile.
+            for (const int start : {0, 15, 2047}) {
+                plane_attention_case(
+                    (std::string(name) + " tree").c_str(), key, value, rotated,
+                    {start, start + 1, start + 1, start + 2, start + 2, start + 3},
+                    std::vector<int>(6), 16, rng, {}, paths);
+            }
             plane_attention_case(name, key, value, rotated, {40, 1999}, {1, 0}, 64, rng);
             plane_attention_case(name, key, value, rotated, {1200, 1201, 1202, 1203}, {0, 0, 0, 0},
                                  16, rng);

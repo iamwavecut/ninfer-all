@@ -15,13 +15,17 @@ using namespace unified;
 // of a projection, whose rows and K come from the operands. Every schedule takes whole 128-row
 // tiles and 256-column K tiles, the share units, and the MMA schedules two K tiles at most. The
 // TMA route (nvfp4_a4_tma.cu) runs 128-row tiles of 128 or 256 tokens, the token tile set by the
-// activation scales' layout.
+// activation scales' layout. T16R32 pads the 9 to 16 tokens of a verification round to 16 instead
+// of 32; its warps reduce each row over K as the others' do.
+using T16R32  = Nvfp4A4MmaSchedule<16, 32, 256, 1, 4, 4, 2>;
 using T32R64  = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
 using T32R128 = Nvfp4A4MmaSchedule<32, 128, 256, 2, 4, 2, 1>;
 using T64R128 = Nvfp4A4MmaSchedule<64, 128, 256, 4, 2, 2, 1>;
 
-static_assert(kNvfp4ShareUnits.rows % T32R64::kBlockRows == 0 &&
+static_assert(kNvfp4ShareUnits.rows % T16R32::kBlockRows == 0 &&
+              kNvfp4ShareUnits.rows % T32R64::kBlockRows == 0 &&
               kNvfp4ShareUnits.rows % T32R128::kBlockRows == 0);
+static_assert(kNvfp4WaveCandidates[5].least_k == T16R32::kStages * T16R32::kBlockK);
 static_assert(kNvfp4ShareUnits.columns % T32R128::kBlockK == 0 &&
               kNvfp4GeneralA4MinK / T32R128::kBlockK >= T32R128::kStages);
 
@@ -29,14 +33,16 @@ static_assert(kNvfp4ShareUnits.columns % T32R128::kBlockK == 0 &&
 // wave weighted by what one costs that tile (common/wave_tiles.h). The weights are the RTX 5090's
 // per-wave times in tenths of T64R128's, fitted over the shares of Qwen3.8-27B's projections at two
 // and four ranks (bench/ops/linear_bench.cu, 8 to 2048 tokens): the tile they pick runs within
-// 0.2% of the fastest of the five at every width measured.
-enum class Tile : std::uint8_t { T32R64, T32R128, T64R128, Tma128, Tma256 };
+// 0.2% of the fastest of the five at every width measured. T16R32 has no weight: it runs where the
+// device profile measured it.
+enum class Tile : std::uint8_t { T32R64, T32R128, T64R128, Tma128, Tma256, T16R32 };
 constexpr std::array kTiles{
     WaveTile{T32R64::kBlockTokens, T32R64::kBlockRows, 6},
     WaveTile{T32R128::kBlockTokens, T32R128::kBlockRows, 8},
     WaveTile{T64R128::kBlockTokens, T64R128::kBlockRows, 10},
     WaveTile{128, 128, 10},
     WaveTile{256, 128, 15},
+    WaveTile{T16R32::kBlockTokens, T16R32::kBlockRows, 0},
 };
 
 template <class Schedule, class Output>
@@ -50,6 +56,7 @@ void launch_schedule(const Weight& w, Output output, Nvfp4A4Workspace scratch, s
 template <class Output>
 void launch_mma(Tile tile, const Weight& w, Output output, Nvfp4A4Workspace scratch,
                 std::int32_t tokens, cudaStream_t stream) {
+    if (tile == Tile::T16R32) return launch_schedule<T16R32>(w, output, scratch, tokens, stream);
     if (tile == Tile::T32R64) return launch_schedule<T32R64>(w, output, scratch, tokens, stream);
     if (tile == Tile::T32R128) return launch_schedule<T32R128>(w, output, scratch, tokens, stream);
     launch_schedule<T64R128>(w, output, scratch, tokens, stream);

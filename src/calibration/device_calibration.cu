@@ -94,7 +94,7 @@ std::vector<int> share_widths(WaveFormat format, int chunk) {
     std::vector<int> widths;
     const int first = format == WaveFormat::Fp8 ? ops::detail::kFp8GeneralA8MinTokens
                                                 : ops::detail::kNvfp4GeneralA4MinTokens;
-    for (int t : {chunk, 512, 128, 64, 256, 1024, 32, first}) {
+    for (int t : {chunk, 512, 128, 64, 256, 1024, 32, ops::detail::wave_width(format, first)}) {
         if (t >= first && t <= chunk &&
             std::find(widths.begin(), widths.end(), t) == widths.end()) {
             widths.push_back(t);
@@ -2467,7 +2467,7 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
         for (auto [n, k] : options.startup->nvfp4) {
             keys.push_back("nvfp4_general_prefill/" + std::to_string(n) + "x" + std::to_string(k));
             if (options.startup->needs(keys.back(), std::min(options.startup->chunk, 4096))) {
-                shapes.push_back({n, k, {}, keys.back(), {}, {}});
+                shapes.push_back({n, k, {}, {}, keys.back(), {}, {}});
             }
         }
     } else {
@@ -2478,7 +2478,9 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
         const bool prefill = ops::detail::nvfp4_general_measures_prefill(shape);
         if (options.expired()) { return; }
         const bool cublas  = !shape.cublas.empty();
-        if (!wanted(shape.mid) && !(prefill && wanted(shape.prefill)) &&
+        const bool round   = !shape.round.empty();
+        if (!wanted(shape.mid) && !(round && wanted(shape.round)) &&
+            !(prefill && wanted(shape.prefill)) &&
             !(cublas && wanted(shape.cublas))) {
             continue;
         }
@@ -2498,6 +2500,9 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
         };
         std::vector<Family> families = {{std::string(shape.mid), {24, 32, 40, 48, 56, 64}, run,
                                          result, {}, true}};
+        if (round) {
+            families.push_back({std::string(shape.round), {16}, run, result, {}, true});
+        }
         // The profile's own choice among the kernels, then BF16 rows through cuBLAS against it: a
         // sum in another order, so near the kernels' bits and not equal to them.
         WorkspaceArena workspace(
@@ -3395,7 +3400,7 @@ void calibrate_shares(ops::DeviceRouteProfile& profile, Timer& timer,
                 bf.device_reference = &ref_bf;
                 f32.device_reference = &ref_f32;
                 for (auto candidate : wave_candidates(format)) {
-                    if (n % candidate.rows == 0) bf.candidates.emplace_back(candidate.name);
+                    if (candidate.takes(n, k)) bf.candidates.emplace_back(candidate.name);
                 }
                 std::vector<const Family*> cases{&bf, &f32};
                 Family warm_bf = bf, warm_f32 = f32;
@@ -3637,7 +3642,8 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         if (ops::current_device_blackwell()) {
             StartupWork shares;
             shares.fp8_shares = {{4352, 5120}, {5120, 8704}};
-            shares.nvfp4_shares = shares.fp8_shares;
+            // Muse Glimmer's two MLP projections, whose verification rounds have up to 16 tokens.
+            shares.nvfp4_shares = {{4352, 5120}, {5120, 8704}, {39936, 6656}, {6656, 19968}};
             calibrate_shares(pending, timer, trial_options, shares, properties.l2CacheSize);
         }
         if (trial_options.only.empty() || trial_options.only.starts_with("fp8_a8")) {

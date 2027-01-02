@@ -388,7 +388,8 @@ Each node attends to the original context and its own ancestors, including itsel
 The target selects the next token at each visited node. Only the selected path
 enters the KV cache and DFlash2 state. The final target token starts the next step.
 
-Use one GPU, one slot and unsealed F16 KV. The tree disables timed probes. Omit
+Use one GPU, one slot and any KV format but the sealed ones, without `--kv-center`. The selected
+path keeps its stored codes and scales. The tree disables timed probes. Omit
 probability floors and adaptive drafting. Sampling, token penalties,
 grammar, banned words and logprobs use ordinary chain verification.
 
@@ -961,7 +962,8 @@ the choice between them never changes the output. Prompts through cuBLAS are the
 
 Ampere and Ada cards widen each pair of weights with its scale in BF16, where the product is exact.
 The card's [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)
-chooses among the schedules of 17–64 tokens (`nvfp4_general_mid`) and of prompts
+chooses among the schedules of 9–16 tokens (`nvfp4_general_round`), of 17–64
+(`nvfp4_general_mid`) and of prompts
 (`nvfp4_general_prefill`), and sends a prompt's products to cuBLAS (`nvfp4_cublas`).
 
 #### NVFP4 prompts through cuBLAS

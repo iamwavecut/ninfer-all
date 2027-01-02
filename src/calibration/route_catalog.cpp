@@ -101,6 +101,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         add("moe_dense_rows/bf16", {"simt", "mma"});
         add("moe_dense_rows/mxfp8", {"simt", "mma"});
         for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
+            if (!shape.round.empty()) { add(std::string(shape.round), {"b3"}); }
             add(std::string(shape.mid), {"c24", "c32", "c40", "c48", "c56", "c64"});
             if (ops::detail::nvfp4_general_measures_prefill(shape)) {
                 add(std::string(shape.prefill), {"packed"});

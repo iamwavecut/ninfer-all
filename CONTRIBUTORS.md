@@ -57,6 +57,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [nevermore131315](https://github.com/nevermore131315) (Nevermore Team I, C, G) | Every expert's routes counted in a file that a viewer maps (`--expert-map`), and exact cache tables on the GPU after the expert cache gives memory back; the second-continuation case and measurements of conversation branches; other replies that go on while a long prompt is read (`--interleave-prompts`) in Mistral 5, Gemma 4, Flint, Inkling 2 and Hy4-Flash | [#1621](https://github.com/iamwavecut/ninfer-all/pull/1621), [#1671](https://github.com/iamwavecut/ninfer-all/pull/1671), [#1521](https://github.com/iamwavecut/ninfer-all/issues/1521) |
 | [xiaojiu131619-max](https://github.com/xiaojiu131619-max) | Kernels for ternary TQ1_G matrices | [#1666](https://github.com/iamwavecut/ninfer-all/pull/1666) |
 | [IronicDeGawd](https://github.com/IronicDeGawd) | Image encoding with the Hy4.1-Flash vision tower | [#1694](https://github.com/iamwavecut/ninfer-all/pull/1694) |
+| [wpsadmns](https://github.com/wpsadmns) | Muse Glimmer's DFlash2 trees over every unsealed KV format, NVFP4 tiles for calls of 16 tokens, and the idea of copies that JSON escapes change | [#1855](https://github.com/iamwavecut/ninfer-all/pull/1855) |
 
 ## Work carried from other forks
 
