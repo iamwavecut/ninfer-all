@@ -1215,7 +1215,8 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                        .backend_kv_pages = backend_pool ? quote.backend_kv_page_entitlement : 0U}};
         request.optional_resources = {};
 
-        request.digits = prompt.digits;
+        request.digits     = prompt.digits;
+        request.token_text = prompt.token_text;
         if (ngram_draft_window != 0) { take_ngram_index(request, prompt); }
 
         std::optional<VisionPrefillPlan> vision;

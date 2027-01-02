@@ -2,6 +2,7 @@
 
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
+#include "runtime/contract/escaped_lookup.h"
 #include "runtime/contract/series_draft.h"
 
 #include <algorithm>
@@ -86,6 +87,10 @@ namespace ninfer::runtime {
 //
 // with 23 / 28, 18 / 24 and 15 / 21 proposals that the first token already refuted.
 //
+// **A copy may be escaped.** A file that the model writes into a JSON string, or reads from one, has
+// other tokens there than in its source; EscapedLookup copies it by its text. Its copy takes the
+// place of one of equal tokens where its source gives more of the sequence's last tokens.
+//
 // Returns the number of drafts written, and zero when the n-gram has not been seen before -- which
 // the round already treats as a plain decode step. `cursor` is the sequence's own; a default one is
 // "none".
@@ -96,6 +101,9 @@ struct LookupCursor {
     std::size_t matched = 0;
     // Whether the last proposal continued a table's rows instead (RowDrafts).
     bool rows = false;
+    // The last proposal's source: its next token's place in the ledger, and how many of the ledger's
+    // last tokens it gives, up to EscapedLookup::kTail.
+    std::size_t source = 0, copied = 0;
 };
 
 // The re-acquisition of a copy after an edit (see above): the tokens that must match near the copy's
@@ -111,6 +119,8 @@ inline constexpr std::uint32_t kSeriesLeast = 4;
 // even if the replacement has the same length.
 class LookupIndex {
 public:
+    EscapedLookup escaped;
+
     void reset() noexcept { *this = {}; }
 
     template<class Matches>
@@ -118,7 +128,7 @@ public:
         const auto count         = ledger.size() - n;
         const std::size_t stride = n >= 8 ? 4 : 1;
         if (count < indexed_ || n != ngram_) {
-            reset();
+            forget();
             ngram_ = n;
         }
         // Every n-gram starting at 4i through 4i+3 contains [4i+3,4i+n).
@@ -185,6 +195,13 @@ private:
     std::size_t ngram_ = 0, indexed_ = 0;
     unsigned misses_   = 0;
 
+    void forget() noexcept {
+        heads_.clear();
+        previous_.clear();
+        ngram_ = indexed_ = 0;
+        misses_           = 0;
+    }
+
     bool prepare(std::size_t count) {
         try {
             if (heads_.empty()) { heads_.resize(kBuckets); }
@@ -193,7 +210,7 @@ private:
             }
             return true;
         } catch (const std::bad_alloc&) {
-            reset();
+            forget();
             return false;
         }
     }
@@ -208,20 +225,35 @@ private:
     return std::equal(end - tokens, end, end - tokens - cursor.lag);
 }
 
-// The rows a lookup may continue (SeriesDraft) and how many tokens of them: a predicted row is
-// nearly always right, so it may take a wider verification than a copy. `out` holds the wider of
-// the two.
+// What a lookup proposes beside a copy of equal tokens, and how many tokens of it a round takes:
+// `digits` for the rows it may continue (SeriesDraft), where a predicted row is nearly always right
+// and may take a wider verification than a copy, and `text` for an escaped copy (EscapedLookup),
+// which needs the request's index.
 struct RowDrafts {
     const DigitTokens* digits = nullptr;
     std::uint32_t most        = 0;
 };
+struct EscapedDrafts {
+    const TokenText* text = nullptr;
+    std::uint32_t most    = 0;
+    // The drafts that a model proposes where no copy does. An escaped copy often ends after a few
+    // tokens, where its string does: one with fewer drafts leaves the round to the model, unless
+    // the round has no room for more.
+    std::uint32_t model = 0;
+};
 
+// `out` holds the widest of the three.
 [[nodiscard]] inline std::uint32_t lookup_draft(std::span<const TokenId> ledger,
                                                 std::uint32_t ngram, std::uint32_t max_drafts,
                                                 TokenId* out, LookupCursor& cursor,
-                                                LookupIndex* index = nullptr, RowDrafts rows = {}) {
+                                                LookupIndex* index = nullptr, RowDrafts rows = {},
+                                                EscapedDrafts escaped = {}) {
     if (rows.most == 0) { rows.digits = nullptr; }
-    if (ngram == 0 || (max_drafts == 0 && rows.digits == nullptr) || out == nullptr) { return 0; }
+    if (escaped.most == 0 || index == nullptr) { escaped.text = nullptr; }
+    if (ngram == 0 || out == nullptr ||
+        (max_drafts == 0 && rows.digits == nullptr && escaped.text == nullptr)) {
+        return 0;
+    }
     const std::size_t size = ledger.size();
     if (size <= ngram) { return 0; }
 
@@ -231,25 +263,20 @@ struct RowDrafts {
     std::vector<TokenId> row;
     std::size_t length = 0;
     cursor.rows        = false;
-    const auto same_table = [&] {
+    cursor.source = cursor.copied = 0;
+    const auto same_table         = [&] {
         return lookup_copies(ledger, cursor, std::max<std::size_t>(length, ngram));
     };
     if (rows.digits != nullptr) {
         const auto count =
             SeriesDraft::propose(ledger, *rows.digits, kSeriesLeast, rows.most, out, &length);
-        if (count > max_drafts || (count == max_drafts && !same_table())) {
+        const std::uint32_t copies = std::max(max_drafts, escaped.text ? escaped.most : 0);
+        if (count > copies || (count != 0 && count == copies && !same_table())) {
             cursor.rows = true;
             return count;
         }
-        if (max_drafts == 0) { return 0; }
         row.assign(out, out + count);
     }
-    const auto choose = [&](std::uint32_t copied) {
-        if (row.empty() || (copied >= row.size() && same_table())) { return copied; }
-        std::copy(row.begin(), row.end(), out);
-        cursor.rows = true;
-        return static_cast<std::uint32_t>(row.size());
-    };
 
     // Whether the n tokens from `start` are the ledger's last n, whose last token is the one just
     // committed.
@@ -267,39 +294,66 @@ struct RowDrafts {
         for (std::uint32_t j = 0; j < count; ++j) { out[j] = ledger[follow + j]; }
         cursor.lag     = size - follow;
         cursor.matched = size;
-        return choose(count);
+        cursor.source  = follow;
+        while (cursor.copied < std::min(follow, EscapedLookup::kTail) &&
+               ledger[follow - 1 - cursor.copied] == ledger[size - 1 - cursor.copied]) {
+            ++cursor.copied;
+        }
+        return count;
     };
-
-    // The copy this sequence followed, where its source has advanced with the ledger, else near it.
-    if (cursor.lag > 0 && cursor.lag < size && cursor.matched <= size) {
-        const std::size_t follow = size - cursor.lag;
-        if (follow >= ngram && matches(follow - ngram, ngram)) { return propose(follow); }
-        if (ngram > kLookupHotNgram && size - cursor.matched <= kLookupHotSpan) {
-            const std::size_t hot = kLookupHotNgram;
-            for (std::size_t d = 0; d <= kLookupHotWindow; ++d) {
-                // Ahead of the source first (a deletion), then behind it (an insertion).
-                if (const std::size_t e = follow + d; e >= hot && e < size && matches(e - hot, hot)) {
-                    return propose(e);
-                }
-                if (d > 0 && d <= follow) {
-                    if (const std::size_t e = follow - d; e >= hot && matches(e - hot, hot)) {
+    const auto copy = [&]() -> std::uint32_t {
+        // The copy this sequence followed, where its source has advanced with the ledger, else near
+        // it.
+        if (cursor.lag > 0 && cursor.lag < size && cursor.matched <= size) {
+            const std::size_t follow = size - cursor.lag;
+            if (follow >= ngram && matches(follow - ngram, ngram)) { return propose(follow); }
+            if (ngram > kLookupHotNgram && size - cursor.matched <= kLookupHotSpan) {
+                const std::size_t hot = kLookupHotNgram;
+                for (std::size_t d = 0; d <= kLookupHotWindow; ++d) {
+                    // Ahead of the source first (a deletion), then behind it (an insertion).
+                    if (const std::size_t e = follow + d;
+                        e >= hot && e < size && matches(e - hot, hot)) {
                         return propose(e);
+                    }
+                    if (d > 0 && d <= follow) {
+                        if (const std::size_t e = follow - d; e >= hot && matches(e - hot, hot)) {
+                            return propose(e);
+                        }
                     }
                 }
             }
         }
-    }
+        if (index != nullptr) {
+            const auto start = index->latest(ledger, ngram, matches);
+            if (start < size - ngram) { return propose(start + ngram); }
+        } else {
+            for (std::size_t start = size - ngram; start-- > 0;) {
+                if (matches(start, ngram)) { return propose(start + ngram); }
+            }
+        }
+        if (cursor.matched > size || size - cursor.matched > kLookupHotSpan) { cursor = {}; }
+        return 0;
+    };
 
-    if (index != nullptr) {
-        const auto start = index->latest(ledger, ngram, matches);
-        if (start < size - ngram) { return propose(start + ngram); }
-    } else {
-        for (std::size_t start = size - ngram; start-- > 0;) {
-            if (matches(start, ngram)) { return propose(start + ngram); }
+    std::uint32_t count = max_drafts != 0 ? copy() : 0;
+    bool same           = count != 0 && same_table();
+    if (escaped.text != nullptr) {
+        const auto other = index->escaped.propose(ledger, *escaped.text, ngram, escaped.most);
+        // Of two that go back as far, the escaped one without an escape in them: the other may be
+        // the plain text, and ends at the next one.
+        if (other.tokens.size() >= std::max(1U, std::min(escaped.model, escaped.most)) &&
+            (other.matched > cursor.copied || (other.matched == cursor.copied && !other.escapes))) {
+            count = static_cast<std::uint32_t>(other.tokens.size());
+            std::ranges::copy(other.tokens, out);
+            cursor.source = other.source;
+            cursor.copied = other.matched;
+            same          = other.matched >= std::max<std::size_t>(length, ngram);
         }
     }
-    if (cursor.matched > size || size - cursor.matched > kLookupHotSpan) { cursor = {}; }
-    return choose(0);
+    if (row.empty() || (count >= row.size() && same)) { return count; }
+    std::ranges::copy(row, out);
+    cursor.rows = true;
+    return static_cast<std::uint32_t>(row.size());
 }
 
 // A model proposal may already end in a copy. Extend it only from committed tokens.

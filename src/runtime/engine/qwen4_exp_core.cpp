@@ -4223,10 +4223,10 @@ struct Qwen4ExpCore::Impl {
     // appeared earlier in its sequence: up to `width` of the tokens that followed then, in place
     // of the drafter's guess, which is weakest where the output repeats its input; verification
     // keeps it exact. With `copies_only` a request that neither copies (CopyWindow) nor continues a
-    // table's rows proposes none. `alone`: no other request decodes, and a structured answer also
-    // drafts the text its grammar dictates.
+    // table's rows proposes none. `model`: the drafts of the drafter's guess. `alone`: no other
+    // request decodes, and a structured answer also drafts the text its grammar dictates.
     [[nodiscard]] std::vector<TokenId> look_up(Request& r, std::uint32_t width, bool copies_only,
-                                               bool alone) {
+                                               std::uint32_t model, bool alone) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         const std::uint32_t room     = std::min(width, max_context - r.position - 1);
         std::vector<TokenId> out(room);
@@ -4235,11 +4235,12 @@ struct Qwen4ExpCore::Impl {
         auto& cursor = slots[r.slot].lookup_cursor;
         const auto matched =
             runtime::lookup_draft(ledger, lookup_ngram, rows_only ? 0 : room, out.data(), cursor,
-                                  &r.lookup_index, {&instance.frontend.digit_tokens(), room});
+                                  &r.lookup_index, {&instance.frontend.digit_tokens(), room},
+                                  {&instance.frontend.token_text(), rows_only ? 0 : room, model});
         auto found =
-            r.copy_window.limit(matched, width, ledger.size() - cursor.lag, r.prompt_tokens.size());
+            r.copy_window.limit(matched, width, cursor.source, r.prompt_tokens.size());
         if (copies_only && !cursor.rows &&
-            !runtime::lookup_copies(ledger, cursor, models::qwen4_exp::CopyWindow::kCopied)) {
+            cursor.copied < models::qwen4_exp::CopyWindow::kCopied) {
             found = 0;
         }
         if (found == 0) { r.copy_window = {}; }
@@ -4315,7 +4316,10 @@ struct Qwen4ExpCore::Impl {
             const bool copies_only    = joint > 1 && runs_join();
             for (const auto& request : speculative) {
                 rows.push_back({.request = request, .drafts = drafting});
-                if (width != 0) { rows.back().lookup = look_up(*request, width, copies_only, ran == 1); }
+                if (width != 0) {
+                    rows.back().lookup = look_up(*request, width, copies_only,
+                                                 drafting ? drafts : 0, ran == 1);
+                }
                 lookups += !rows.back().lookup.empty();
             }
         } else if (drafting) {

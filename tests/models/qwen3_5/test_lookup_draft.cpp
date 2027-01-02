@@ -9,10 +9,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <exception>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,6 +28,199 @@ using namespace ninfer::runtime;
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
+}
+
+// A tokenizer of words, runs of spaces and single characters whose vocabulary grows with the text;
+// token 0 has no text, like a special one.
+class Words {
+public:
+    [[nodiscard]] TokenText text() {
+        return {[this](TokenId id) { return std::string_view(words_.at(std::size_t(id))); },
+                [this](std::string_view bytes) { return tokens(bytes); }};
+    }
+
+    [[nodiscard]] std::vector<TokenId> tokens(std::string_view bytes) {
+        std::vector<TokenId> out;
+        for (std::size_t i = 0; i < bytes.size();) {
+            const auto kind = [&](std::size_t at) {
+                const auto c = static_cast<unsigned char>(bytes[at]);
+                return c == ' ' ? 1 : std::isalnum(c) != 0 || c >= 0x80 ? 2 : c == '\\' ? 3 : 0;
+            };
+            std::size_t end = i + 1;
+            // As tokenizers do: a backslash and the letter after it are often one token, and so are
+            // two backslashes.
+            if (kind(i) == 3 && end < bytes.size()) {
+                ++end;
+            } else if (kind(i) != 0) {
+                while (end < bytes.size() && kind(end) == kind(i) && end - i < 7) { ++end; }
+            }
+            const std::string word(bytes.substr(i, end - i));
+            auto found = ids_.find(word);
+            if (found == ids_.end()) {
+                found = ids_.emplace(word, TokenId(words_.size())).first;
+                words_.push_back(word);
+            }
+            out.push_back(found->second);
+            i = end;
+        }
+        return out;
+    }
+
+private:
+    std::deque<std::string> words_{""};
+    std::map<std::string, TokenId> ids_;
+};
+
+std::string in_json(std::string_view text, int depth) {
+    std::string out(text);
+    for (; depth > 0; --depth) {
+        std::string next;
+        for (const char c : out) {
+            next += c == '\n'   ? "\\n"
+                    : c == '\t' ? "\\t"
+                    : c == '"'  ? "\\\""
+                    : c == '\\' ? "\\\\"
+                                : std::string(1, c);
+        }
+        out = std::move(next);
+    }
+    return out;
+}
+
+// The rounds that give `answer` after `prompt` with the lookup's drafts under greedy acceptance.
+std::size_t rounds(Words& words, const std::vector<TokenId>& prompt, std::string_view answer,
+                   bool escaped) {
+    const TokenText text              = words.text();
+    const std::vector<TokenId> output = words.tokens(answer);
+    std::vector<TokenId> ledger       = prompt;
+    LookupIndex index;
+    LookupCursor cursor;
+    std::array<TokenId, 15> out{};
+    std::size_t count = 0;
+    for (std::size_t at = 0; at < output.size(); ++count) {
+        ledger.push_back(output[at++]);
+        const std::uint32_t found =
+            lookup_draft(ledger, 8, 15, out.data(), cursor, &index, {},
+                         {escaped ? &text : nullptr, 15});
+        require(found <= 15, "a copy exceeds its round");
+        for (std::uint32_t i = 0; i < found && at < output.size() && out[i] == output[at]; ++i) {
+            ledger.push_back(output[at++]);
+        }
+    }
+    return count;
+}
+
+void an_escaped_copy_goes_on() {
+    std::string file;
+    for (int i = 0; i < 40; ++i) {
+        const std::string n = std::to_string(i * i + 7);
+        file += "def step_" + n + "(items, limit=" + n + "):\n    \"\"\"Returns item " + n +
+                " of \\\"items\\\".\"\"\"\n    print(\"step " + n + "\\n\", items[" + n +
+                "])\n\treturn items.get(\"key " + n + "\") if limit > " + n + " else None\n\n";
+    }
+    std::string edited = file;
+    for (std::size_t at = 0, i = 0; (at = edited.find("items", at)) != std::string::npos; ++i) {
+        if (i % 9 == 4) { edited.replace(at, 5, i % 2 == 0 ? "values" : "xs"); }
+        at += 5;
+    }
+    const auto check = [&](int from, int to, const std::string& copy, std::size_t most) {
+        Words words;
+        std::vector<TokenId> prompt = words.tokens("Here is the file. " + in_json(file, from));
+        prompt.push_back(0);
+        const std::string answer = (to > 0 ? "{\"content\": \"" : "```\n") + in_json(copy, to);
+        const std::size_t plain = rounds(words, prompt, answer, false),
+                          found = rounds(words, prompt, answer, true);
+        std::printf("escapes %d -> %d: %zu tokens, %zu rounds by tokens, %zu by text\n", from, to,
+                    words.tokens(answer).size(), plain, found);
+        require(found * most <= plain, "an escaped copy was lost");
+    };
+    check(0, 1, file, 3);
+    check(0, 2, file, 3);
+    check(1, 0, file, 3);
+    check(2, 0, file, 3);
+    check(1, 2, file, 3);
+    check(2, 1, file, 3);
+    check(0, 1, edited, 2);
+    check(1, 0, edited, 2);
+    check(0, 0, file, 1);
+    check(1, 1, file, 1);
+}
+
+void an_escaped_copy_keeps_to_its_text() {
+    Words words;
+    const TokenText text = words.text();
+    const auto propose   = [&](std::string_view prompt, std::string_view output, std::size_t most) {
+        std::vector<TokenId> ledger = words.tokens(prompt);
+        ledger.push_back(0); // what a special token ends
+        const auto last = words.tokens(output);
+        ledger.insert(ledger.end(), last.begin(), last.end());
+        EscapedLookup lookup;
+        const auto copy = lookup.propose(ledger, text, 4, most);
+        require(copy.tokens.size() <= most, "a copy exceeds its room");
+        std::string out;
+        for (const TokenId token : copy.tokens) { out += text.bytes(token); }
+        return out;
+    };
+    const std::string_view source = "one line\nsaid \"two\" words\nC:\\dir and more";
+    require(propose(source, R"({"a": "one line\nsaid )", 64) == R"(\"two\" words\nC:\\dir and more)",
+            "the plain text in a JSON string");
+    require(propose(source, R"({"a": "{\"b\": \"one line\\nsaid )", 64) ==
+                R"(\\\"two\\\" words\\nC:\\\\dir and more)",
+            "the plain text in a JSON string inside another");
+    require(propose(R"({"a": "one line\nsaid \"two\" words", "b": 1})", "one line\nsaid ", 64) ==
+                "\"two\" words",
+            "a JSON string as plain text, to its end");
+    require(propose(source, R"({"a": "one line\nsaid )", 3).size() < 8, "the room for drafts");
+    require(propose(source, R"({"a": "one line\nsaid )", 0).empty(), "no room for drafts");
+    require(propose(source, "one line said ", 64).empty(), "text without an escape");
+    require(propose(source, R"({"a": "nothing of it\nhere )", 64).empty(), "no source");
+    // The output's last token may end inside an escape.
+    Words letters;
+    const TokenText single = {letters.text().bytes, [&](std::string_view bytes) {
+                                  std::vector<TokenId> out;
+                                  for (const char c : bytes) {
+                                      out.push_back(letters.tokens(std::string_view(&c, 1)).front());
+                                  }
+                                  return out;
+                              }};
+    for (const auto& [output, next] : {std::pair<std::string, std::string>{
+                                           R"("one line\nsaid \)", R"("two\" words\nC:)"},
+                                       {R"("\"one line\\nsaid \\)", R"(\"two\\\" word)"}}) {
+        std::vector<TokenId> ledger = single.tokens(source);
+        ledger.push_back(0);
+        const auto last = single.tokens(output);
+        ledger.insert(ledger.end(), last.begin(), last.end());
+        EscapedLookup lookup;
+        std::string out;
+        for (const TokenId token : lookup.propose(ledger, single, 8, next.size()).tokens) {
+            out += single.bytes(token);
+        }
+        require(out == next, "the rest of an escape under way");
+    }
+}
+
+void a_short_escaped_copy_leaves_the_round_to_the_model() {
+    Words words;
+    const TokenText text         = words.text();
+    const std::string_view line  = R"(x = "Returns the pump rows, \"pump\" first.")";
+    const auto propose           = [&](std::string_view output, std::uint32_t model) {
+        std::vector<TokenId> ledger = words.tokens(std::string(line) + "\n" + R"(y = 1)");
+        ledger.push_back(0);
+        const auto last = words.tokens(output);
+        ledger.insert(ledger.end(), last.begin(), last.end());
+        LookupIndex index;
+        LookupCursor cursor;
+        std::array<TokenId, 7> out{};
+        const auto count =
+            lookup_draft(ledger, 4, 0, out.data(), cursor, &index, {}, {&text, 7, model});
+        std::string copy;
+        for (std::uint32_t i = 0; i < count; ++i) { copy += text.bytes(out[i]); }
+        return copy;
+    };
+    const std::string_view output = "the pump rows, \"pump\"";
+    require(propose(output, 0) == " first.", "the rest of the string, without a model");
+    require(propose(output, 7).empty(), "three tokens in place of the model's seven");
+    require(propose(output, 2) == " first.", "more than the model drafts");
 }
 
 void continues_the_earlier_occurrence() {
@@ -585,6 +781,9 @@ int main() {
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();
         replacement_and_rewind_drop_old_links();
+        an_escaped_copy_goes_on();
+        an_escaped_copy_keeps_to_its_text();
+        a_short_escaped_copy_leaves_the_round_to_the_model();
         continues_the_earlier_occurrence();
         extends_only_strong_matches_in_committed_history();
         a_miss_reports_zero();

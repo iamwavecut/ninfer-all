@@ -6,6 +6,7 @@
 #include "text/schema_forms.h"
 #include "text/schema_normalization.h"
 #include "text/string_constraints.h"
+#include "text/unicode.h"
 #include <bit>
 #include <xgrammar/xgrammar.h>
 #include <nlohmann/json.hpp>
@@ -571,34 +572,6 @@ std::string dictated(xgrammar::GrammarMatcher& matcher, std::string text, std::s
     return out;
 }
 
-// The length of the whole UTF-8 characters that `text` begins with. A grammar works on bytes: two
-// values that begin with the same bytes of different characters dictate a part of a character, and
-// a token that ends inside one leaves the rest of it to dictate. A tokenizer takes neither.
-std::size_t whole_characters(std::string_view text) {
-    std::size_t at = 0;
-    while (at < text.size()) {
-        const auto lead = static_cast<unsigned char>(text[at]);
-        const std::size_t length = lead < 0x80                   ? 1
-                                   : lead >= 0xC2 && lead < 0xE0 ? 2
-                                   : lead >= 0xE0 && lead < 0xF0 ? 3
-                                   : lead >= 0xF0 && lead < 0xF5 ? 4
-                                                                 : 0;
-        if (length == 0 || length > text.size() - at) { break; }
-        const auto follows = [&](std::size_t i) {
-            const auto byte = static_cast<unsigned char>(text[at + i]);
-            // The second byte rules out an overlong form, a surrogate and what is past U+10FFFF.
-            const unsigned low  = i == 1 && lead == 0xE0 ? 0xA0 : i == 1 && lead == 0xF0 ? 0x90 : 0x80;
-            const unsigned high = i == 1 && lead == 0xED ? 0x9F : i == 1 && lead == 0xF4 ? 0x8F : 0xBF;
-            return byte >= low && byte <= high;
-        };
-        std::size_t i = 1;
-        while (i < length && follows(i)) { ++i; }
-        if (i != length) { break; }
-        at += length;
-    }
-    return at;
-}
-
 } // namespace
 
 std::vector<TokenId> GrammarState::dictate(std::span<const TokenId> drafts, std::size_t room,
@@ -623,7 +596,9 @@ std::vector<TokenId> GrammarState::dictate(std::span<const TokenId> drafts, std:
     // A token is a byte at least; the longest names take a few tokens.
     constexpr std::size_t kTokenBytes = 16;
     std::string next = dictated(matcher, std::move(text), (room - kept) * kTokenBytes);
-    next.resize(whole_characters(next));
+    // A grammar works on bytes: two values that begin with the same bytes of different characters
+    // dictate a part of a character, and a token that ends inside one leaves the rest of it.
+    next.resize(unicode_internal::whole_characters(next));
     if (next.empty()) { return out; }
     out.resize(kept);
     for (const TokenId token : (*impl_->encode)(next)) {

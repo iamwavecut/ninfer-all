@@ -17,6 +17,9 @@ std::string normalize_nfc(std::string_view text);
 CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset,
                                 std::string_view context);
 std::vector<CodepointSpan> utf8_codepoints(std::string_view text, std::string_view context);
+// The length of the whole UTF-8 characters that `text` begins with: a tokenizer takes no part of
+// one, and a text cut at a byte or a token may end inside one.
+std::size_t whole_characters(std::string_view text);
 std::string codepoint_to_utf8(std::int32_t codepoint);
 
 bool is_letter(std::int32_t codepoint) noexcept;

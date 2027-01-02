@@ -1433,6 +1433,18 @@ public:
                                                      : std::string_view{};
             },
             [&](std::string_view text) { return tokenizer->encode(text); });
+        token_text = std::make_shared<const runtime::TokenText>(
+            [tokens = tokenizer](TokenId id) {
+                return tokens->is_valid_token(id) && !tokens->is_special_token(id) &&
+                               !tokens->is_added_token(id)
+                           ? tokens->decode_token_bytes(id)
+                           : std::string_view{};
+            },
+            [tokens = tokenizer](std::string_view bytes) {
+                return tokens->encode(
+                    bytes.substr(0, text::unicode_internal::whole_characters(bytes)),
+                    {.parse_added_tokens = false});
+            });
         ngram_sources_enabled = options.ngram_sources_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {
@@ -1674,6 +1686,7 @@ public:
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     std::shared_ptr<const runtime::DigitTokens> digits;
+    std::shared_ptr<const runtime::TokenText> token_text;
     // The tokens of recent replies (ContextCacheHints::keep_sampled_tokens).
     std::shared_ptr<fi::SampledRuns> sampled_runs = std::make_shared<fi::SampledRuns>();
     fi::ProcessorOptions processor;
@@ -1978,6 +1991,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
     result.digits              = impl_->digits;
+    result.token_text          = impl_->token_text;
     result.tool_call_output    = tool_call_output;
     impl_->assign_lora(result, options.lora);
     // A request that does not draft reads one token: it needs no proposal sources or index.
@@ -2274,6 +2288,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
     result.digits              = impl_->digits;
+    result.token_text          = impl_->token_text;
     result.token_ids           = std::move(token_ids);
     impl_->assign_lora(result, lora);
     if (impl_->ngram_sources_enabled && speculative_drafting) {
@@ -2400,6 +2415,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     data.lora_scales           = source.lora_scales;
     data.lora_key              = source.lora_key;
     data.digits                = source.digits;
+    data.token_text            = source.token_text;
     data.loop_cd_off           = source.loop_cd_off;
     // A later rewind at or after this one resumes from the end of this prompt.
     if (!generated.empty() && data.identity.reusable) {
@@ -2429,6 +2445,11 @@ std::vector<TokenId> Frontend::tokenize_text(std::string_view text, bool parse_s
 const runtime::DigitTokens& Frontend::digit_tokens() const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return *impl_->digits;
+}
+
+const runtime::TokenText& Frontend::token_text() const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    return *impl_->token_text;
 }
 
 std::string Frontend::token_bytes(TokenId token) const {

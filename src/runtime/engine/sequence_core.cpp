@@ -3078,13 +3078,16 @@ struct SequenceCore<Instance>::Impl {
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
-    // output exact. A copy takes at most `copies` of them. The count proposed, 0 without a match.
-    std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, TokenId* out) {
+    // output exact. A copy takes at most `copies` of them; without one the drafter proposes `model`.
+    // The count proposed, 0 without a match.
+    std::uint32_t lookup(Request& r, std::uint32_t steps, std::uint32_t copies, std::uint32_t model,
+                         TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
         const std::uint32_t found = runtime::lookup_draft(
             ledger, lookup_ngram, std::min(steps, copies), out, slots[r.slot].lookup_cursor,
-            &r.lookup_index, {&instance.frontend.digit_tokens(), steps});
+            &r.lookup_index, {&instance.frontend.digit_tokens(), steps},
+            {&instance.frontend.token_text(), std::min(steps, copies), model});
         ledger.pop_back();
         return found;
     }
@@ -3268,9 +3271,11 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId> proposal(room);
                 const std::uint32_t copies =
                     decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
-                std::uint32_t found =
-                    room != 0 ? lookup(*request, room, copies, proposal.data()) : 0;
                 const bool drafts_model = draftable(*request, steps);
+                std::uint32_t found =
+                    room != 0 ? lookup(*request, room, copies, drafts_model ? steps : 0,
+                                       proposal.data())
+                              : 0;
                 // In a planned round the drafter takes the rows of a request whose lookups keep
                 // failing or pay no row, for a while (DraftYield::rests).
                 if (planned && found != 0 && drafts_model && request->lookup_yield.rests()) {

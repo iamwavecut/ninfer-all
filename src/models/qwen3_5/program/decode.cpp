@@ -464,6 +464,18 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
             match.tokens = std::move(rows);
         }
     }
+    // An escaped copy, as far back as the best of equal tokens, where it is more than the neural
+    // drafts.
+    if (request.token_text) {
+        auto copy = request.lookup_index.escaped.propose(ledger, *request.token_text,
+                                                         ngram_min_match, maximum);
+        if (copy.tokens.size() > draft_window &&
+            (copy.matched > match.matched || (copy.matched == match.matched && !copy.escapes))) {
+            match         = {};
+            match.tokens  = std::move(copy.tokens);
+            match.matched = static_cast<std::uint32_t>(copy.matched);
+        }
+    }
     if (alone && request.grammar) {
         auto dictated = request.grammar->dictate(match.tokens, maximum,
                                                  text::GrammarState::least_beside(draft_window));

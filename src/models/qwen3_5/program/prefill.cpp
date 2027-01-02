@@ -1228,7 +1228,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                         const auto found = ::ninfer::runtime::lookup_draft(
                             std::span<const TokenId>(sequence.ledger), lookup_ngram, draft_window,
                             sequence.mtp_drafts.data(), sequence.lookup_cursor, &request.lookup_index,
-                            {request.digits.get(), draft_window});
+                            {request.digits.get(), draft_window},
+                            {request.token_text.get(), draft_window, sequence.mtp_draft_count});
                         if (found != 0) { sequence.mtp_draft_count = found; }
                     }
                 }
